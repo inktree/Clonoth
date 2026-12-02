@@ -62,12 +62,10 @@ secret_skills/
 .DS_Store
 Thumbs.db
 
-# Test-only content is kept out of the cleaned original repository
-tests/
-test_*.py
-**/__tests__/
-*.test.*
-*.spec.*
+# Test results (tests and fixtures live in tests/); ad-hoc test scripts at the repo root
+test-results/
+/test_*.py
+
 tools/
 
 /TEMP/
