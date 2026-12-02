@@ -32,6 +32,8 @@ brotlicffi>=1.1.0          # aiohttp C parser needs this for Brotli (br) decodin
 
 # Optional plugins / tools (default off; install only what you enable):
 # - plugins/draw (NovelAI V5 image stream): msgpack>=1.0.0
+# - tools/stocktool (rename quote.disabled.py / history_tool.disabled.py to enable):
+#   akshare>=1.12, yfinance>=0.2, requests>=2.31
 
 # Optional platform adapters are documented separately:
 # - Discord: adapters/discord/README.md
