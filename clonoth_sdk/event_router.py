@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import json
 import logging
 from pathlib import Path
 import re
@@ -36,13 +37,16 @@ from typing import Any, Awaitable, Callable
 
 from .approval import ApprovalTracker, auto_approve
 from .callbacks import AdapterCallbacks
-from .client import ClonothClient
+from .client import ClonothClient, StreamGap
 from .config import BotConfig
 from .outbound_store import OutboundRecord, OutboundStore
 from .state import ChildTaskState, MainTaskState, SessionState, TriggerInfo
 from .types import DeliveryContext, Event
 
 logger = logging.getLogger("clonoth_sdk.event_router")
+
+# 补发（replayed）事件中只分发这些类型，其余只推进游标。
+_REPLAY_DISPATCH_TYPES = frozenset({"outbound_message", "intermediate_reply"})
 
 # --------------------------------------------------------------------------
 #  协议标记清理
@@ -76,7 +80,8 @@ class EventRouter:
     """WebSocket 事件消费主循环 + 协议状态管理 + 适配器分发。
 
     [2026-06-03] WS-only mode. HTTP poll fallback has been removed.
-    /v1/events is now purely a log/audit endpoint.
+    /v1/events is now purely a log/audit endpoint. 重连时以 after_seq 请求补发，
+    补发事件只分发 outbound_message / intermediate_reply。
 
     通过全局 WebSocket /v1/ws 消费实时事件，处理协议状态（trigger 匹配、
     session 映射、watermark 推进、审批去重），然后通过 AdapterCallbacks
@@ -140,6 +145,8 @@ class EventRouter:
         self._outbound_owner = f"router:{uuid.uuid4().hex}"
         self._outbound_retry_wakeup = asyncio.Event()
         self._last_outbound_prune = 0.0
+        self._receipt_retry_at = 0.0
+        self._receipt_backoff = 0.0
         self._running = False
         # [2026-05-29 restart detection fix] Why: request_restart(target=engine)
         # actually triggers a FULL restart (supervisor+engine), wiping supervisor's
@@ -292,6 +299,10 @@ class EventRouter:
                     break
                 if raw_event.get("type") == "ping":
                     continue
+                if raw_event.get("replayed") and raw_event.get("type") not in _REPLAY_DISPATCH_TYPES:
+                    # 补发只为找回断线期间的回复；旧审批/进度/任务事件重放会重复触发副作用。
+                    self._after_seq = max(self._after_seq, int(raw_event.get("seq") or 0))
+                    continue
                 event = Event.from_dict(raw_event)
                 accepted = await self._dispatch(event)
                 # Runtime receive cursor may advance after local outbox acceptance.
@@ -302,6 +313,20 @@ class EventRouter:
                     self._after_seq = max(self._after_seq, event.seq)
             if self._running:
                 raise ConnectionError("WebSocket stream ended")
+        except StreamGap as gap:
+            if gap.reason == "history_expired":
+                # 游标之后的历史已不可得（已轮转，或服务端 seq 比游标小：换了实例/旧版轮转后重新计数）：
+                # 期间的回复找不回，游标与持久游标一并对齐到服务端当前 seq 再重连。
+                # 不能取 max：服务端 seq 更小时游标不变，会反复触发 gap。
+                logger.warning(
+                    "outbound_gap_detected after_seq=%s earliest_seq=%s latest_seq=%s",
+                    self._after_seq, gap.earliest_seq, gap.latest_seq,
+                )
+                self._after_seq = max(0, int(gap.latest_seq or 0))
+                self._outbound_store.reset_processed_seq(self._after_seq)
+            else:
+                # 本连接积压溢出：保留游标，重连后由补发找回。
+                logger.warning("ws_stream_gap reason=%s after_seq=%s", gap.reason, self._after_seq)
         finally:
             sweep_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -508,15 +533,21 @@ class EventRouter:
                 replay_generation=record.replay_generation,
                 force_replay=record.replay_generation > 0,
             )
+            sent = False
             if event.type == "intermediate_reply":
                 await self._deliver_intermediate_reply(
                     event, record.delivery, delivery_context=delivery_context,
                 )
             else:
-                await self._deliver_outbound_message(
+                sent = await self._deliver_outbound_message(
                     event, record.delivery, delivery_context=delivery_context,
                 )
-            self._outbound_store.acknowledge(record, owner=self._outbound_owner)
+            self._outbound_store.acknowledge(
+                record, owner=self._outbound_owner,
+                receipt=self._receipt(record, "sent", attempt=attempt, route=route) if sent else None,
+            )
+            if sent:
+                self._outbound_retry_wakeup.set()
             self._after_seq = max(self._after_seq, record.seq)
             self._maybe_prune_outbound_sent()
             logger.info(
@@ -543,6 +574,10 @@ class EventRouter:
                 if not retryable:
                     self._outbound_store.mark_dead_letter(
                         record, exc, owner=self._outbound_owner,
+                        receipt=self._receipt(
+                            record, "dead_letter", attempt=attempt, route=route,
+                            ambiguous=ambiguous_ack, error=exc,
+                        ),
                     )
                     logger.error(
                         "outbound_delivery_dead_letter", exc_info=True,
@@ -564,10 +599,15 @@ class EventRouter:
                         ambiguous_ack=ambiguous_ack,
                     )
                     return False
+                # 只报首次失败，之后的重试结果由 sent/dead_letter 回执给出
+                first_failure = record.attempt == 0
                 delay = self._outbound_store.mark_failed(
                     record, exc, owner=self._outbound_owner,
                     initial_delay=max(0.05, self._config.outbound_retry_initial),
                     max_delay=max(max(0.05, self._config.outbound_retry_initial), self._config.outbound_retry_max),
+                    receipt=self._receipt(
+                        record, "retry", attempt=attempt, route=route, ambiguous=ambiguous_ack, error=exc,
+                    ) if first_failure else None,
                 )
             except Exception as persist_exc:
                 logger.critical(
@@ -661,6 +701,58 @@ class EventRouter:
                 },
             )
 
+    def _receipt(
+        self, record: OutboundRecord, outcome: str, *, attempt: int, route: str,
+        ambiguous: bool = False, error: BaseException | None = None,
+    ) -> dict[str, Any] | None:
+        """The ``delivery_receipt`` for a final reply this adapter owns, or None.
+
+        It is stored in the outbox row in the same transaction as the outcome and
+        posted by ``_flush_receipts`` until the supervisor accepts it, so a
+        supervisor outage or adapter restart does not lose it. ``attempt`` is the
+        number of this delivery try (1 = first); the supervisor relates the receipt
+        to the reply by ``event_seq``, so a ``/重发`` replay lands on the same reply.
+        """
+        if record.event.get("type") != "outbound_message" or not self._adapter_owns_conversation_key(route):
+            return None
+        event = Event.from_dict(record.event)
+        receipt = {
+            "session_id": str(record.delivery.get("session_id") or event.session_id or ""),
+            "event_seq": record.seq,
+            "task_id": record.task_id,
+            "source_inbound_seq": int(event.payload.get("source_inbound_seq") or 0),
+            "conversation_key": route,
+            "outcome": outcome,
+            "ambiguous": bool(ambiguous),
+            "attempt": int(attempt),
+            "replay_generation": record.replay_generation,
+        }
+        if error is not None:
+            receipt["error"] = f"{type(error).__name__}: {error}"[:300]
+        return receipt
+
+    async def _flush_receipts(self) -> None:
+        """Post stored receipts; keep them on transport/5xx errors (backoff), drop on 4xx."""
+        if time.time() < self._receipt_retry_at:
+            return
+        for key, raw in self._outbound_store.unreported_receipts():
+            payload = json.loads(raw)
+            session_id = str(payload.pop("session_id", "") or "")
+            try:
+                await self._client.post_event(session_id, "delivery_receipt", payload, timeout=5.0)
+            except Exception as exc:
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                if isinstance(status, int) and 400 <= status < 500 and status not in (408, 429):
+                    logger.warning("delivery_receipt_rejected seq=%s status=%s", payload.get("event_seq"), status)
+                    self._outbound_store.clear_receipt(key, raw)
+                    continue
+                self._receipt_backoff = min(60.0, max(1.0, self._receipt_backoff * 2))
+                self._receipt_retry_at = time.time() + self._receipt_backoff
+                logger.debug("delivery_receipt_report_failed seq=%s error=%s", payload.get("event_seq"), exc)
+                return
+            self._outbound_store.clear_receipt(key, raw)
+        self._receipt_backoff = 0.0
+
     def _maybe_prune_outbound_sent(self, *, force: bool = False) -> int:
         now = time.time()
         interval = max(1.0, self._config.outbound_prune_interval)
@@ -689,6 +781,7 @@ class EventRouter:
                 if not self._running:
                     return
                 await self._deliver_outbound_record(record)
+            await self._flush_receipts()
 
             next_retry = self._outbound_store.next_retry_at()
             timeout = minimum_scan
@@ -1048,8 +1141,11 @@ class EventRouter:
         delivery: dict[str, Any],
         *,
         delivery_context: DeliveryContext | None = None,
-    ) -> None:
-        """Deliver once; mutate trigger state only after callback success."""
+    ) -> bool:
+        """Deliver once; mutate trigger state only after callback success.
+
+        Returns whether a platform send ran (False: internal/empty/other adapter's reply).
+        """
         p = event.payload
         src_seq = int(p.get("source_inbound_seq") or 0)
         context = delivery_context or DeliveryContext(
@@ -1085,7 +1181,7 @@ class EventRouter:
             if self._state.get_main_state(src_seq) is main_state:
                 self._state.remove_main_state(src_seq)
             await self._notify_response_info(event, trigger)
-            return
+            return True
         if trigger is not None:
             # Background entry task (no local user trigger: adapter restart,
             # scheduled run...). Settle its progress UI best-effort, then deliver
@@ -1105,9 +1201,9 @@ class EventRouter:
         # Neither an internal owner nor an internal executor is public output.
         if node_id.startswith("system.") or reply_node_id.startswith("system."):
             logger.debug("Skip system node outbound: %s / %s", node_id, reply_node_id)
-            return
+            return False
         if not text and not attachments:
-            return
+            return False
 
         conv_key = (
             str(delivery.get("conversation_key") or "").strip()
@@ -1122,6 +1218,7 @@ class EventRouter:
             node_id=reply_node_id, delivery_context=context,
         )
         await self._notify_response_info(event)
+        return True
 
     # ------------------------------------------------------------------
     #  intermediate_reply — 中间回复（入口节点 / 子节点）

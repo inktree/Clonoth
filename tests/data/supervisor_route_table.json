@@ -16,6 +16,7 @@
    }
   ],
   "middleware": [
+   "ConfigAuditMiddleware",
    "BaseHTTPMiddleware"
   ],
   "plugin_routes": [
@@ -137,6 +138,16 @@
     "name": "all_tool_names",
     "path": "/v1/admin/config/all-tool-names",
     "response_model": "list[str]"
+   },
+   {
+    "auth": "admin",
+    "kind": "http",
+    "methods": [
+     "GET"
+    ],
+    "name": "config_changes",
+    "path": "/v1/admin/config/changes",
+    "response_model": "dict[str, typing.Any]"
    },
    {
     "auth": "admin",
@@ -457,6 +468,36 @@
     "name": "update_tool_raw",
     "path": "/v1/admin/config/tools/{name}/raw",
     "response_model": "dict[str, typing.Any]"
+   },
+   {
+    "auth": "admin",
+    "kind": "http",
+    "methods": [
+     "GET"
+    ],
+    "name": "monitor_flows",
+    "path": "/v1/admin/monitor/flows",
+    "response_model": "dict[str, typing.Any]"
+   },
+   {
+    "auth": "admin",
+    "kind": "http",
+    "methods": [
+     "GET"
+    ],
+    "name": "monitor_flow",
+    "path": "/v1/admin/monitor/flows/{inbound_seq}",
+    "response_model": "dict[str, typing.Any]"
+   },
+   {
+    "auth": "admin",
+    "kind": "http",
+    "methods": [
+     "GET"
+    ],
+    "name": "monitor_llm_audit",
+    "path": "/v1/admin/monitor/llm-audits/{request_id}",
+    "response_model": ""
    },
    {
     "auth": "admin",
@@ -1209,13 +1250,6 @@
     "name": "session_workspace_put",
     "path": "/v1/sessions/{session_id}/workspace",
     "response_model": "dict[str, typing.Any]"
-   },
-   {
-    "auth": "ws_closed_4003",
-    "kind": "ws",
-    "methods": [],
-    "name": "session_ws",
-    "path": "/v1/sessions/{session_id}/ws"
    },
    {
     "auth": "admin",
@@ -1380,6 +1414,7 @@
    }
   ],
   "middleware": [
+   "ConfigAuditMiddleware",
    "BaseHTTPMiddleware"
   ],
   "plugin_routes": [
@@ -1521,6 +1556,16 @@
     "name": "all_tool_names",
     "path": "/v1/admin/config/all-tool-names",
     "response_model": "list[str]"
+   },
+   {
+    "auth": "admin",
+    "kind": "http",
+    "methods": [
+     "GET"
+    ],
+    "name": "config_changes",
+    "path": "/v1/admin/config/changes",
+    "response_model": "dict[str, typing.Any]"
    },
    {
     "auth": "admin",
@@ -1841,6 +1886,36 @@
     "name": "update_tool_raw",
     "path": "/v1/admin/config/tools/{name}/raw",
     "response_model": "dict[str, typing.Any]"
+   },
+   {
+    "auth": "admin",
+    "kind": "http",
+    "methods": [
+     "GET"
+    ],
+    "name": "monitor_flows",
+    "path": "/v1/admin/monitor/flows",
+    "response_model": "dict[str, typing.Any]"
+   },
+   {
+    "auth": "admin",
+    "kind": "http",
+    "methods": [
+     "GET"
+    ],
+    "name": "monitor_flow",
+    "path": "/v1/admin/monitor/flows/{inbound_seq}",
+    "response_model": "dict[str, typing.Any]"
+   },
+   {
+    "auth": "admin",
+    "kind": "http",
+    "methods": [
+     "GET"
+    ],
+    "name": "monitor_llm_audit",
+    "path": "/v1/admin/monitor/llm-audits/{request_id}",
+    "response_model": ""
    },
    {
     "auth": "admin",
@@ -2593,13 +2668,6 @@
     "name": "session_workspace_put",
     "path": "/v1/sessions/{session_id}/workspace",
     "response_model": "dict[str, typing.Any]"
-   },
-   {
-    "auth": "ws_closed_4003",
-    "kind": "ws",
-    "methods": [],
-    "name": "session_ws",
-    "path": "/v1/sessions/{session_id}/ws"
    },
    {
     "auth": "admin",
@@ -2781,6 +2849,7 @@
    }
   ],
   "middleware": [
+   "ConfigAuditMiddleware",
    "BaseHTTPMiddleware"
   ],
   "plugin_routes": [
@@ -2919,6 +2988,16 @@
     "name": "all_tool_names",
     "path": "/v1/admin/config/all-tool-names",
     "response_model": "list[str]"
+   },
+   {
+    "auth": "admin",
+    "kind": "http",
+    "methods": [
+     "GET"
+    ],
+    "name": "config_changes",
+    "path": "/v1/admin/config/changes",
+    "response_model": "dict[str, typing.Any]"
    },
    {
     "auth": "admin",
@@ -3239,6 +3318,36 @@
     "name": "update_tool_raw",
     "path": "/v1/admin/config/tools/{name}/raw",
     "response_model": "dict[str, typing.Any]"
+   },
+   {
+    "auth": "admin",
+    "kind": "http",
+    "methods": [
+     "GET"
+    ],
+    "name": "monitor_flows",
+    "path": "/v1/admin/monitor/flows",
+    "response_model": "dict[str, typing.Any]"
+   },
+   {
+    "auth": "admin",
+    "kind": "http",
+    "methods": [
+     "GET"
+    ],
+    "name": "monitor_flow",
+    "path": "/v1/admin/monitor/flows/{inbound_seq}",
+    "response_model": "dict[str, typing.Any]"
+   },
+   {
+    "auth": "admin",
+    "kind": "http",
+    "methods": [
+     "GET"
+    ],
+    "name": "monitor_llm_audit",
+    "path": "/v1/admin/monitor/llm-audits/{request_id}",
+    "response_model": ""
    },
    {
     "auth": "admin",
@@ -3991,13 +4100,6 @@
     "name": "session_workspace_put",
     "path": "/v1/sessions/{session_id}/workspace",
     "response_model": "dict[str, typing.Any]"
-   },
-   {
-    "auth": "ws_closed_4003",
-    "kind": "ws",
-    "methods": [],
-    "name": "session_ws",
-    "path": "/v1/sessions/{session_id}/ws"
    },
    {
     "auth": "admin",

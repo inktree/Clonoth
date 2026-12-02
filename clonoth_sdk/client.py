@@ -19,12 +19,65 @@ SDK 是纯协议层，不包含任何平台（Discord / Telegram 等）相关逻
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import json
+import logging
 from typing import Any, AsyncGenerator
 
 import httpx
 
 from .types import MainModel, Event, HealthInfo, InboundResult, RunningTask
+
+logger = logging.getLogger("clonoth_sdk.client")
+
+# 单个分片事件重组后的字节上限（与服务端 WS_EVENT_MAX_BYTES 一致）。
+_WS_EVENT_MAX_BYTES = 8 * 1024 * 1024
+
+
+class _ChunkAssembler:
+    """重组服务端 event_chunk：同一连接上的分片按 index 顺序连续到达，任何不连续即丢弃。"""
+
+    def __init__(self) -> None:
+        self._id = ""
+        self._parts: list[bytes] = []
+
+    def add(self, frame: dict[str, Any]) -> dict[str, Any] | None:
+        chunk_id = str(frame.get("id") or "")
+        index = int(frame.get("index") or 0)
+        count = int(frame.get("count") or 0)
+        total = int(frame.get("bytes") or 0)
+        if index == 0:
+            self._id, self._parts = chunk_id, []
+        if chunk_id != self._id or index != len(self._parts) or total > _WS_EVENT_MAX_BYTES:
+            logger.warning("ws_chunk_dropped id=%s index=%s count=%s bytes=%s", chunk_id, index, count, total)
+            self._id, self._parts = "", []
+            return None
+        try:
+            self._parts.append(base64.b64decode(str(frame.get("data") or ""), validate=True))
+        except (binascii.Error, ValueError):
+            self._id, self._parts = "", []
+            return None
+        if len(self._parts) < count:
+            return None
+        raw = b"".join(self._parts)
+        self._id, self._parts = "", []
+        if len(raw) != total:
+            logger.warning("ws_chunk_size_mismatch id=%s expected=%s got=%s", chunk_id, total, len(raw))
+            return None
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else None
+
+
+class StreamGap(Exception):
+    """WS 事件流不连续：reason 为 subscriber_overflow（本连接积压溢出）或
+    history_expired（last_seq 之后的历史已不可得，latest_seq 为服务端当前最大 seq）。"""
+
+    def __init__(self, *, reason: str, latest_seq: int = 0, earliest_seq: int = 0):
+        super().__init__(f"stream gap: {reason} earliest={earliest_seq} latest={latest_seq}")
+        self.reason = reason
+        self.latest_seq = latest_seq
+        self.earliest_seq = earliest_seq
 
 
 class ClonothClient:
@@ -126,6 +179,7 @@ class ClonothClient:
         channel: str,
         conversation_key: str,
         text: str,
+        display_text: str | None = None,
         message_id: str | None = None,
         attachments: list[dict[str, Any]] | None = None,
         use_context: bool = True,
@@ -143,6 +197,7 @@ class ClonothClient:
             channel: 频道类型标识，如 "discord_guild"、"discord_dm"、"cli"
             conversation_key: 会话键，如 "discord:123456"
             text: 用户消息文本（含历史上下文）
+            display_text: 用户原话（展示用）；text 里拼了上下文头时必须给出
             message_id: 平台消息 ID（可选）
             attachments: 附件列表（可选），每项为 {"path": ..., "name": ...} 格式
             use_context: 是否使用对话上下文，默认 True
@@ -160,6 +215,8 @@ class ClonothClient:
             "text": text,
             "use_context": use_context,
         }
+        if display_text is not None:
+            payload["display_text"] = display_text
         if message_id is not None:
             payload["message_id"] = message_id
         if attachments:
@@ -216,11 +273,22 @@ class ClonothClient:
         resp.raise_for_status()
         return [Event.from_dict(e) for e in resp.json()]
 
+    async def post_event(
+        self, session_id: str, event_type: str, payload: dict[str, Any], *, timeout: float | None = None,
+    ) -> None:
+        """向会话追加一条持久事件（POST /v1/sessions/{id}/events），如投递回执 delivery_receipt。"""
+        resp = await self._http().post(
+            f"{self._base_url}/v1/sessions/{session_id}/events",
+            json={"type": event_type, "payload": payload},
+            timeout=self._timeout if timeout is None else timeout,
+        )
+        resp.raise_for_status()
+
     async def ws_connect(self, last_seq: int = 0) -> AsyncGenerator[dict[str, Any], None]:
         """连接全局 WebSocket 事件流，逐条 yield 解析后的事件字典。
 
-        对应 WS /v1/ws。调用方发送 {"last_seq": N} 作为协议兼容帧，
-        Supervisor 不再 replay 历史事件，仅推送连接后的实时事件。
+        对应 WS /v1/ws。首帧发送 {"last_seq": N}：N>0 时 Supervisor 先补发 seq>N 的历史事件
+        （带 ``replayed: true``）再转实时。事件流不连续时收到 ``stream_gap``，抛 StreamGap。
         """
         # [SDK WS 2026-05-19] Why: EventRouter needs lower-latency delivery than
         # HTTP polling while keeping /v1/events as fallback. How: derive /v1/ws
@@ -258,17 +326,53 @@ class ClonothClient:
 
         async with websockets.connect(ws_url, **connect_kwargs) as ws:
             await ws.send(json.dumps({"last_seq": int(last_seq or 0)}))
+            chunks = _ChunkAssembler()
             async for message in ws:
                 data = json.loads(message)
                 if not isinstance(data, dict):
                     continue
+                if data.get("type") == "event_chunk":
+                    data = chunks.add(data)
+                    if data is None:
+                        continue
                 if data.get("type") == "ping":
                     # Why: Supervisor sends heartbeat frames when the stream is
                     # idle. How: consume them here instead of yielding pseudo
                     # events. Purpose: EventRouter and adapters only see durable
                     # EventLog rows.
                     continue
+                if data.get("type") == "stream_gap":
+                    raise StreamGap(
+                        reason=str(data.get("reason") or ""),
+                        latest_seq=int(data.get("latest_seq") or 0),
+                        earliest_seq=int(data.get("earliest_seq") or 0),
+                    )
+                if data.get("type") == "event_too_large":
+                    # 单事件超过 WS 分片上限：经 HTTP 取回原事件再照常交出；HTTP 失败则抛出，
+                    # 由 EventRouter 断线重连、按游标重新补发。取不到（未落盘或已轮转清理）才只交出占位。
+                    full = await self._fetch_event(int(data.get("seq") or 0))
+                    if full is None:
+                        logger.warning(
+                            "ws_event_too_large_lost seq=%s event_type=%s bytes=%s",
+                            data.get("seq"), data.get("event_type"), data.get("bytes"),
+                        )
+                    else:
+                        data = {**full, "replayed": True} if data.get("replayed") else full
                 yield data
+
+    async def _fetch_event(self, seq: int) -> dict[str, Any] | None:
+        """按 seq 经 GET /v1/events 取回一条落盘事件（不受 WS 分片上限约束）。"""
+        if seq <= 0:
+            return None
+        resp = await self._http().get(
+            f"{self._base_url}/v1/events", params={"after_seq": seq - 1, "limit": 1},
+        )
+        resp.raise_for_status()
+        rows = resp.json()
+        # 历史已过期时接口返回最近窗口，必须核对 seq。
+        if rows and isinstance(rows[0], dict) and int(rows[0].get("seq") or 0) == seq:
+            return rows[0]
+        return None
 
     # ================================================================
     #  Approval — 审批决策
