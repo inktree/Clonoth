@@ -52,7 +52,20 @@ class PromptSectionContext:
     # declarative surface self-contained.
     runtime_cfg: dict[str, Any] = field(default_factory=dict)
     workspace_name: str = ""
+    # 会话绑定的工作目录（RunContext.workspace）；None = 未绑定，工具回落到 workspace_root。
+    workspace: Path | None = None
+    # 提示词预览（supervisor 进程）：render 只读，不得记录命中、写文件或发请求。
+    preview: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
+
+
+def _slot_segment(message: dict[str, Any], name: str, hashes: Any, scope: str) -> dict[str, Any]:
+    from engine.prompt_segments import whole
+
+    ref: dict[str, Any] = {"section": name}
+    if isinstance(hashes, dict) and hashes:
+        ref["item"] = next(iter(hashes))
+    return whole(message, "slot_section", label=name, owner=name, ref=ref, scope=scope)
 
 
 @dataclass
@@ -132,7 +145,7 @@ class PromptSectionRegistry:
     def render_scope(self, scope: str, ctx: PromptSectionContext) -> list[str]:
         """Render all sections of one scope in order as plain text parts.
 
-        Dict-shaped returns contribute their content text; use render_messages
+        Dict-shaped returns contribute their content text; use render_static_named
         when message boundaries matter (static scope). Failures are isolated.
         """
         parts: list[str] = []
@@ -145,29 +158,27 @@ class PromptSectionRegistry:
                 parts.append(item.strip())
         return parts
 
-    def render_messages(self, scope: str, ctx: PromptSectionContext) -> list[dict[str, Any]]:
-        """Render all sections of one scope in order as message dicts.
+    def render_static_named(self, ctx: PromptSectionContext) -> list[tuple[str, dict[str, Any]]]:
+        """Render static sections in order as (section name, message) pairs.
 
-        Why: static sections like knowledge injection own their message shape
-        (separate system messages per block). How: dict returns pass through
-        with a _section marker; plain strings wrap into user messages as
-        before. Purpose: one render pass serves both content-string and
-        message-boundary use cases.
+        Dict returns keep their own message shape (separate system messages per
+        block); plain strings wrap into user messages. The name lets a preset
+        place one section with a ``section:<name>`` slot (engine/prompt_presets.py).
         """
-        messages: list[dict[str, Any]] = []
-        for item in self._render_items(scope, ctx):
+        messages: list[tuple[str, dict[str, Any]]] = []
+        for name, item in self._render_named_items("static", ctx):
             if isinstance(item, dict):
                 if str(item.get("content") or "").strip():
                     msg = dict(item)
                     msg["_section"] = True
-                    messages.append(msg)
+                    messages.append((name, _slot_segment(msg, name, item.get("_injected_hashes"), "static")))
             elif isinstance(item, str) and item.strip():
-                messages.append({"role": "user", "content": item.strip(), "_section": True})
+                messages.append((name, _slot_segment({"role": "user", "content": item.strip(), "_section": True}, name, None, "static")))
         return messages
 
-    def render_dynamic_entries(self, ctx: PromptSectionContext) -> list[tuple[str, dict[str, str]]]:
-        """Render dynamic units with stable section or provider-supplied keys."""
-        entries: list[tuple[str, dict[str, str]]] = []
+    def render_dynamic_entries(self, ctx: PromptSectionContext) -> list[tuple[str, str, dict[str, str]]]:
+        """Render dynamic units as (section name, text, hashes) with stable section or provider-supplied keys."""
+        entries: list[tuple[str, str, dict[str, str]]] = []
         counts: dict[str, int] = {}
         for name, item in self._render_named_items("dynamic", ctx):
             if isinstance(item, dict):
@@ -184,7 +195,7 @@ class PromptSectionRegistry:
                 counts[name] = idx + 1
                 key = f"section:{name}" if idx == 0 else f"section:{name}#{idx}"
                 hashes = {key: content_sha1(text)}
-            entries.append((text, hashes))
+            entries.append((name, text, hashes))
         return entries
 
     def _render_items(self, scope: str, ctx: PromptSectionContext) -> list[Any]:

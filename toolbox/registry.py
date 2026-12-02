@@ -4,6 +4,7 @@ import ast
 import asyncio
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -150,6 +151,9 @@ def _extract_tool_spec(py: Path) -> tuple[dict[str, Any] | None, float | None]:
     return spec, timeout_sec
 
 
+# Script tools import root modules (clonoth_fs, clonoth_channels) of this install.
+_INSTALL_ROOT = str(Path(__file__).resolve().parents[1])
+
 _SCRIPT_IDENTITY_ENV_KEYS = (
     "CLONOTH_SUPERVISOR_URL",
     "CLONOTH_SESSION_ID",
@@ -167,10 +171,12 @@ def _script_tool_env(ctx: Any) -> dict[str, str]:
 
     Identity keys inherited from the Engine process are dropped first, so a
     value missing on the current ToolContext never leaks a stale identity.
-    Tools that call back into the supervisor use these to address the right
-    session and conversation.
+    Tools such as qq_forward / drawtools use these to call back into the
+    supervisor for the right session and conversation. PYTHONPATH starts with
+    the install root so every script can import its root modules.
     """
     env = _safe_subprocess_env()
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (_INSTALL_ROOT, env.get("PYTHONPATH", "")) if p)
     for key in _SCRIPT_IDENTITY_ENV_KEYS:
         env.pop(key, None)
     values = {
@@ -343,7 +349,7 @@ class ToolRegistry:
 
         self.reload()
 
-    def register_builtin_tool(self, name: str, description: str, input_schema: dict[str, Any], func: ToolFunc, *, pure: bool = False) -> Callable[[], None]:
+    def register_builtin_tool(self, name: str, description: str, input_schema: dict[str, Any], func: ToolFunc, *, pure: bool = False, source: str = "") -> Callable[[], None]:
         """Register one builtin tool declared by a built-in plugin.
 
         Why: some built-in tools now live with their owning plugin instead of
@@ -371,6 +377,8 @@ class ToolRegistry:
             "input_schema": input_schema,
             "pure": bool(pure),
         }
+        if source:
+            spec["source"] = source  # e.g. "mcp": tool_catalog folds these first
         self._tool_specs[clean_name] = spec
         self._tool_funcs[clean_name] = func
 
@@ -668,8 +676,8 @@ class ToolRegistry:
 
         builtin_names = set(self._tool_specs.keys())
 
-        # Tool packs (tools/<pack>/...) keep entrypoints in subdirectories.
-        # Only files declaring a top-level SPEC register; helper
+        # Tool packs (tools/drawtools/, tools/stocktool/) keep entrypoints in
+        # subdirectories. Only files declaring a top-level SPEC register; helper
         # modules, private (_*) and *.disabled.py files are skipped.
         for py in sorted(self.tools_dir.rglob("*.py")):
             if py.name == "__init__.py" or py.name.startswith("_") or py.name.endswith(".disabled.py"):

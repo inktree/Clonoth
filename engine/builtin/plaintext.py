@@ -11,6 +11,7 @@ from .result import hook_result
 from engine.inference.loop_state import _persist_ctx, _short
 from engine.inference.message_model import MessageMeta, set_message_meta
 from engine.protocol import ACTION_FAIL, ACTION_FINISH, ACTION_PREEMPTED, TaskAction
+from engine.prompt_segments import whole
 
 
 # Why: the built-in loader discovers handlers from per-file metadata.
@@ -48,11 +49,18 @@ class PlaintextRetryHandler:
         if not text:
             return None
 
-        from .preempt import is_preempt_deferred_for_output_reject, is_user_entry_task
+        from .preempt import (
+            is_preempt_deferred_for_output_reject,
+            is_user_entry_task,
+            yield_reply_to_pending_message,
+        )
 
         if ls.node.output_mode == "hybrid" and (
             is_user_entry_task(ls) or is_preempt_deferred_for_output_reject(ls)
         ):
+            # The draft is not kept: the next step injects the waiting input and answers everything.
+            if await yield_reply_to_pending_message(ls):
+                return hook_result(modified=True)
             return hook_result(action=_build_implicit_finish(ctx, ls, resp, text))
 
         if ls.preempt_after_step:
@@ -74,11 +82,11 @@ class PlaintextRetryHandler:
         ls.plaintext_retry_count += 1
         if ls.plaintext_retry_count <= ls.plaintext_retry_max:
             retry_hint = ls.formatter.build_retry_hint()
-            ls.messages.append({
+            ls.messages.append(whole({
                 "role": "user",
                 "content": retry_hint,
                 "_retry_hint": True,
-            })
+            }, "runtime", label="纯文本重试提示", owner="plaintext", ref={"owner": "plaintext"}))
             ls.use_stream = ls.streaming
             return hook_result(modified=True)
 
@@ -101,6 +109,8 @@ def _build_implicit_finish(ctx: Any, ls: Any, resp: Any, text: str) -> TaskActio
     reasoning_text = getattr(resp, "reasoning", None) or ""
     implicit_meta = MessageMeta(
         provider=provider_name,
+        channel=(ls.rctx.response_info or {}).get("channel") or getattr(ls.provider, "channel_id", "") or "",
+        model=(ls.rctx.response_info or {}).get("model") or getattr(ls.provider, "model", "") or "",
         tool_mode=getattr(ls.node, "tool_mode", "fake-native"),
         message_type="assistant",
         timestamp=datetime.now(timezone.utc).isoformat(),
@@ -111,6 +121,7 @@ def _build_implicit_finish(ctx: Any, ls: Any, resp: Any, text: str) -> TaskActio
         has_reasoning=bool(reasoning_text),
         thought_summary=getattr(resp, "thought_summary", None) or "",
         usage=dict(ls.last_usage) if ls.last_usage else {},
+        context=dict(ls.last_context or {}),
     )
     set_message_meta(assistant_msg, implicit_meta)
     ls.messages.append(assistant_msg)

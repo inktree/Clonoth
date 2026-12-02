@@ -4,7 +4,8 @@
 Crontab every 6h. Pure Python, no LLM calls.
 
 1. events.jsonl rotation (>50MB → keep 3 backups)
-2. temp files: chat_dump/chunk/compact/messages, temp_summary (>24h)
+2. temp files: chat_dump/chunk/compact/messages, temp_summary, clonoth_fs
+   leftovers data/**/.*.tmp and config/**/.*.tmp (>24h)
 3. artifacts (>24h)
 4. attachments (>24h)
 5. QQ/NapCat internal media/cache files (>7d, conservative; NapCat/temp kept)
@@ -21,8 +22,11 @@ from pathlib import Path
 
 import yaml
 
+from clonoth_fs import atomic_write_yaml
+
 # ── Paths ──────────────────────────────────────
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+CONFIG_DIR = DATA_DIR.parent / "config"
 EVENTS_FILE = DATA_DIR / "events.jsonl"
 SIGNALS_FILE = DATA_DIR / "signals.jsonl"
 LOG_FILE = DATA_DIR / "logs" / "cleanup.log"
@@ -68,6 +72,8 @@ ONEBOT_CACHE_GLOB = "onebot_*"
 TEMP_GLOBS = [
     "chat_dump_*", "chat_chunk_*", "chat_compact_*", "chat_messages_*",
 ]
+# clonoth_fs temp files left by a process killed mid-write; state lives in data/ and config/.
+FS_TEMP_GLOB = "**/.*.tmp"
 
 # Child Session 隔离（Phase C）：过期 child session 的 JSONL 文件清理
 # child_*.jsonl 超过此时间未修改则删除。与 runtime.yaml 中 child_session.ttl_hours 对齐。
@@ -90,8 +96,9 @@ TRANSCRIPTS_MAX_AGE = float(os.getenv("CLONOTH_TRANSCRIPTS_MAX_AGE_SECONDS", str
 LOG_MAX_AGE = float(os.getenv("CLONOTH_LOG_MAX_AGE_SECONDS", str(3 * 24 * 3600)))  # 3 d
 LOG_KEEP_NAMES = {"cleanup.log"}
 
-# Debug-only LLM error snapshots.
-LLM_ERROR_SNAPSHOT_MAX_AGE = float(os.getenv("CLONOTH_LLM_ERROR_SNAPSHOT_MAX_AGE_SECONDS", str(3 * 24 * 3600)))
+# Request-level LLM audit records data/llm_audits/YYYYMMDD/*.json (engine.llm_audit);
+# limits come from engine.audit.* in the runtime config.
+LLM_AUDITS_DIR = DATA_DIR / "llm_audits"
 
 
 def _log_init():
@@ -187,14 +194,15 @@ def purge_dir(directory: Path, max_age: float, label: str, recursive=False):
 def purge_temp_globs():
     cutoff = time.time() - TEMP_MAX_AGE
     deleted = 0
-    for pat in TEMP_GLOBS:
-        for p in DATA_DIR.glob(pat):
-            try:
-                if p.is_file() and p.stat().st_mtime < cutoff:
-                    p.unlink()
-                    deleted += 1
-            except Exception:
-                pass
+    targets = [p for pat in TEMP_GLOBS for p in DATA_DIR.glob(pat)]
+    targets += [p for root in (DATA_DIR, CONFIG_DIR) for p in root.glob(FS_TEMP_GLOB)]
+    for p in targets:
+        try:
+            if p.is_file() and p.stat().st_mtime < cutoff:
+                p.unlink()
+                deleted += 1
+        except Exception:
+            pass
     logging.info("[temp] deleted %d files", deleted)
 
 
@@ -549,7 +557,7 @@ def purge_expired_memory_entries():
         raw["entries"] = kept
         try:
             if kept:
-                book_path.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
+                atomic_write_yaml(book_path, raw)
             else:
                 book_path.unlink()
                 removed_empty_books += 1
@@ -598,6 +606,51 @@ def purge_old_logs():
     logging.info("[logs] deleted %d files", deleted)
 
 
+def purge_llm_audits(directory: Path = LLM_AUDITS_DIR, *, max_age_hours: float | None = None,
+                     max_total_mb: float | None = None):
+    """Delete audit records older than engine.audit.max_age_hours, then the oldest
+    ones until the directory is under engine.audit.max_total_mb (0 = no limit)."""
+    if max_age_hours is None or max_total_mb is None:
+        from clonoth_runtime import load_runtime_config
+        from engine.llm_audit import AuditConfig
+
+        cfg = AuditConfig.from_runtime(load_runtime_config(DATA_DIR.parent))
+        max_age_hours = cfg.max_age_hours if max_age_hours is None else max_age_hours
+        max_total_mb = cfg.max_total_mb if max_total_mb is None else max_total_mb
+    if max_age_hours > 0:
+        purge_dir(directory, max_age_hours * 3600, "llm_audits", recursive=True)
+    if max_total_mb <= 0 or not directory.exists():
+        return
+    files = []
+    for p in directory.rglob("*"):
+        try:
+            if p.is_file():
+                st = p.stat()
+                files.append((st.st_mtime, st.st_size, p))
+        except OSError:
+            pass
+    total = sum(size for _, size, _ in files)
+    limit = max_total_mb * 1024 * 1024
+    deleted = 0
+    for _, size, p in sorted(files):
+        if total <= limit:
+            break
+        try:
+            p.unlink()
+            total -= size
+            deleted += 1
+        except OSError:
+            pass
+    for dirpath, _, _ in os.walk(str(directory), topdown=False):
+        dp = Path(dirpath)
+        if dp != directory and not any(dp.iterdir()):
+            try:
+                dp.rmdir()
+            except OSError:
+                pass
+    logging.info("[llm_audits] size limit: deleted %d files, %dKB left", deleted, total // 1024)
+
+
 # ── main ──────────────────────────────────────
 def main():
     _log_init()
@@ -627,9 +680,7 @@ def main():
         (purge_expired_memory_entries, {}),
         (purge_expired_transcripts, {}),
         (purge_old_logs, {}),
-        (purge_dir, dict(directory=DATA_DIR / "llm_error_snapshots",
-                         max_age=LLM_ERROR_SNAPSHOT_MAX_AGE, label="llm_error_snapshots",
-                         recursive=True)),
+        (purge_llm_audits, {}),
     ]
 
     for fn, kw in tasks:

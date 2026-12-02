@@ -7,8 +7,8 @@ Configuration (data/config.yaml):
 
     model_capabilities:          # keyed by model name; unlisted models can see images
       deepseek-flash: {vision: false}
-    system_models:
-      vision: {model: ..., base_url: ..., api_key: ...}   # used by read_media
+    channels:
+      - {id: vision, type: ..., base_url: ..., api_key: ..., model: ...}   # used by read_media
 
 Decision for one provider request:
   * primary call: node ``strip_images`` (alias ``no_vision``) when declared, otherwise
@@ -24,6 +24,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from clonoth_fs import atomic_write_text
 from clonoth_runtime import load_yaml_dict
 
 _logger = logging.getLogger(__name__)
@@ -156,8 +157,7 @@ def _describe_sync(workspace_root: Path, rel_path: str) -> str:
         raise ValueError("empty description")
     cache = _cache_file(workspace_root, Path(workspace_root) / rel_path)
     if cache:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(desc, encoding="utf-8")
+        atomic_write_text(cache, desc)
     return desc
 
 

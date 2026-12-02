@@ -33,9 +33,11 @@ interface PluginPanelProps {
    * title bar and close button — the settings-view variant where the sidebar
    * already names the tab and closing is navigation, not an overlay. */
   chrome?: boolean;
+  /** 面板内视图：作为 iframe 地址的 hash 交给面板页（面板页用 location.hash 切视图）。 */
+  view?: string;
 }
 
-export const PluginPanel = ({ entry, title, sessionId, onClose, overlayId, chrome = true }: PluginPanelProps) => {
+export const PluginPanel = ({ entry, title, sessionId, onClose, overlayId, chrome = true, view = '' }: PluginPanelProps) => {
   // remount the frame whenever entry or session changes; the effect below
   // re-publishes the boot object before the new page's scripts run.
   const adminToken = useSettingsStore((state) => state.adminToken);
@@ -117,7 +119,22 @@ export const PluginPanel = ({ entry, title, sessionId, onClose, overlayId, chrom
     frame.addEventListener('load', inject);
     // a remounted frame may already be complete before the listener attaches
     if (frame.contentDocument?.readyState === 'complete') inject();
-    return () => frame.removeEventListener('load', inject);
+    // 宿主切换浅/暗主题只改 <html> 的 class / style，监听它以重新注入，已打开的面板同步生效。
+    const themeObserver = new MutationObserver(inject);
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style'] });
+    // 部分变量随宿主视口变化（--duties-page-inset 在窄屏/宽屏取值不同），宿主窗口尺寸变了也重新注入。
+    let resizeFrame = 0;
+    const onResize = () => {
+      cancelAnimationFrame(resizeFrame);
+      resizeFrame = requestAnimationFrame(inject);
+    };
+    window.addEventListener('resize', onResize);
+    return () => {
+      frame.removeEventListener('load', inject);
+      themeObserver.disconnect();
+      window.removeEventListener('resize', onResize);
+      cancelAnimationFrame(resizeFrame);
+    };
   }, [frameKey, panelReady]);
 
   // [AutoC 2026-08-25] Forward the open intent to the panel page.
@@ -185,7 +202,7 @@ export const PluginPanel = ({ entry, title, sessionId, onClose, overlayId, chrom
       {panelReady && <iframe
         key={frameKey}
         ref={frameRef}
-        src={entry}
+        src={view ? `${entry}#${encodeURIComponent(view)}` : entry}
         title={title}
         className="min-h-0 w-full flex-1 border-0 bg-[var(--duties-bg)]"
       />}
