@@ -262,6 +262,19 @@ def load_text_file(path: Path, default: str = "") -> str:
         return default
 
 
+def example_template_path(path: Path) -> Path:
+    """本地配置 ``foo.ext`` 对应的入库模板 ``foo.example.ext``（同目录）。"""
+    return path.with_name(f"{path.stem}.example{path.suffix}")
+
+
+def local_or_template(path: Path) -> Path | None:
+    """本地文件存在则返回它，否则返回存在的模板；都没有返回 None。"""
+    if path.is_file():
+        return path
+    template = example_template_path(path)
+    return template if template.is_file() else None
+
+
 def resolve_env_ref(text: str) -> str:
     s = str(text or "")
     if s.startswith("$ENV{") and s.endswith("}"):

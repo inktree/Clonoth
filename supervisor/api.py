@@ -80,6 +80,7 @@ from .admin_api import create_admin_router
 from .admin_api import get_admin_token, get_web_auth, init_web_auth, verify_admin_token
 from engine.model import resolve_provider
 from engine.node import load_node
+from clonoth_fs import atomic_write_json
 from clonoth_runtime import load_runtime_config
 from .local_onnx_tts import LocalOnnxTts, config_from_mapping
 from .panel_auth import PanelAuth
@@ -2615,14 +2616,14 @@ def create_app(
                     _restart_checkpointed += st._checkpoint_branch_task_locked(_art)
                     if _all_restart_src_seq is None and _art.source_inbound_seq:
                         _all_restart_src_seq = _art.source_inbound_seq
-                _pending_path.write_text(json.dumps({
+                atomic_write_json(_pending_path, {
                     "session_id": inp.session_id,
                     "target": "all",
                     "conversation_key": _si.conversation_key if _si else "",
                     "channel": _si.channel if _si else "",
                     "checkpointed_messages": _restart_checkpointed,
                     "ts": _now().isoformat(),
-                }), encoding="utf-8")
+                })
             _all_restart_payload: dict[str, Any] = {"text": "✅ 已触发全量重启，系统即将重启..."}
             if _all_restart_src_seq:
                 _all_restart_payload["source_inbound_seq"] = _all_restart_src_seq
@@ -2924,17 +2925,5 @@ def create_app(
     # 路由面的冲突检测才能以完整核心集合为基准，插件无法遮蔽核心端点。
     if getattr(state, "routes_face", None) is not None:
         state.routes_face.attach(app, workspace_root=state.workspace_root)
-
-    # 启动时把 token 写入共享文件供 engine/适配器读取。token 本身不进日志：
-    # stdout 会被 journald 等长期保存，能读日志的人不应顺带拿到管理权限。
-    token = get_admin_token()
-    _token_file = state.workspace_root / "data" / ".admin_token"
-    _token_file.parent.mkdir(parents=True, exist_ok=True)
-    _token_file.write_text(token, encoding="utf-8")
-    try:
-        _token_file.chmod(0o600)
-    except OSError:
-        pass
-    print(f"[admin] 管理 Token 已写入: {_token_file}（不在日志中显示）", flush=True)
 
     return app

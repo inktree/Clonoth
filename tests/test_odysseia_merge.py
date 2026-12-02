@@ -194,6 +194,7 @@ def test_sdk_external_path_classification(tmp_path):
 def test_health_workspace_and_reset_clear_context_usage(tmp_path):
     from fastapi.testclient import TestClient
     from supervisor.api import create_app
+    from supervisor.admin_api import get_admin_token
     from supervisor.eventlog import EventLog
     from supervisor.policy import PolicyEngine
 
@@ -214,7 +215,7 @@ def test_health_workspace_and_reset_clear_context_usage(tmp_path):
     with TestClient(app) as client:
         assert client.get("/v1/health").json()["workspace_root"] == ""
         assert client.get("/openapi.json").status_code == 404
-        token = (data / ".admin_token").read_text(encoding="utf-8").strip()
+        token = get_admin_token()
         assert client.get("/v1/health", headers={"Authorization": f"Bearer {token}"}).json()["workspace_root"] == str(tmp_path)
     assert state.policy.evaluate_read_file(path="data/.admin_token").safety_level.value == "deny"
     assert state.policy.evaluate_read_file(path="data/web_auth.json").safety_level.value == "deny"
@@ -225,7 +226,7 @@ def test_health_workspace_and_reset_clear_context_usage(tmp_path):
     active_session_id = state.get_or_create_session(channel="test", conversation_key="test:reset")
 
     async def _call_context_window():
-        token = (data / ".admin_token").read_text(encoding="utf-8").strip()
+        token = get_admin_token()
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://supervisor",
@@ -247,6 +248,7 @@ def test_health_workspace_and_reset_clear_context_usage(tmp_path):
 def test_knowledge_inject_hygiene_static_index_and_progressive_outlines(tmp_path: Path):
     from types import SimpleNamespace
     from engine.builtin.knowledge_inject import (
+        KeywordAliases,
         build_knowledge_messages,
         build_scan_text,
         is_valid_keyword,
@@ -256,15 +258,17 @@ def test_knowledge_inject_hygiene_static_index_and_progressive_outlines(tmp_path
         save_memory,
     )
 
-    assert not is_valid_keyword("20")
-    assert not is_valid_keyword("#9")
-    assert not is_valid_keyword("ip")
-    assert not is_valid_keyword("日志")
-    assert is_valid_keyword("fb")
-    assert is_valid_keyword("4a")
-    assert is_valid_keyword(r"/\bh3\b/i")
-    assert is_valid_keyword("墨树")
-    assert is_valid_keyword("dol-tilemap")
+    aliases = KeywordAliases.parse({"groups": {"example_net": ["io", "example-net"]}})
+    assert not is_valid_keyword("20", aliases)
+    assert not is_valid_keyword("#9", aliases)
+    assert not is_valid_keyword("ip", aliases)
+    assert not is_valid_keyword("日志", aliases)
+    assert is_valid_keyword("io", aliases)  # 别名组里的叫法不受泛词表过滤
+    assert not is_valid_keyword("io", KeywordAliases())
+    assert is_valid_keyword("fx", aliases)
+    assert is_valid_keyword(r"/\bh3\b/i", aliases)
+    assert is_valid_keyword("墨树", aliases)
+    assert is_valid_keyword("dol-tilemap", aliases)
 
     history = [
         {"role": "user", "content": "上一轮用户提问"},
@@ -293,7 +297,7 @@ def test_knowledge_inject_hygiene_static_index_and_progressive_outlines(tmp_path
             "keywords": [],
             "body": "短正文",
         },
-    ])
+    ], aliases)
     memories = normalize_memory_entries([
         {
             "id": "workflow_packaged",
@@ -322,7 +326,7 @@ def test_knowledge_inject_hygiene_static_index_and_progressive_outlines(tmp_path
             "constant": False,
             "enabled": True,
         },
-    ])
+    ], aliases)
 
     skill_static, skill_dynamic, mem_static, mem_dynamic = build_knowledge_messages(
         tmp_path,
@@ -392,7 +396,7 @@ def test_discord_context_identity_and_key_roles():
 
 
 @pytest.mark.parametrize("provider_name", ["openai", "anthropic", "gemini-vertex"])
-def test_dynamic_tail_alignment_uau_uas_prefill_guard_and_prompt_static_isolation(tmp_path, provider_name):
+def test_dynamic_tail_alignment_prefill_guard_and_prompt_static_isolation(tmp_path, provider_name):
     from types import SimpleNamespace
     from engine.inference.llm_call import _build_messages_for_provider
     from engine.inference.message_assembly import assemble_messages_with_injections
@@ -455,7 +459,7 @@ def test_dynamic_tail_alignment_uau_uas_prefill_guard_and_prompt_static_isolatio
     assert view[6]["content"] == "file_body"
     assert str_msgs[4].get("_dynamic") is True
 
-    # Block mode with trailing assistant prefill (UAU / UAS): _dynamic must NOT be moved after assistant prefill
+    # Block mode with trailing assistant prefill (prefill-style presets): _dynamic must NOT be moved after assistant prefill
     block_msgs = [
         {"role": "system", "content": "sys"},
         {"role": "user", "content": "Below is this turn's dynamic context...", "_dynamic": True},

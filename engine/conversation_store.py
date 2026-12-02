@@ -9,10 +9,11 @@ See: data/session_conversation_store_design.md
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from clonoth_fs import commit_temp, discard_temp, open_temp
 
 
 # ---------------------------------------------------------------------------
@@ -259,34 +260,61 @@ class ConversationStore:
         if messages:
             self.append_batch(session_id, messages)
 
+    def _rewrite_rows(self, session_id: str, transform) -> int:
+        """Atomically rewrite a session file row by row; the one in-place edit path.
+
+        ``transform(row) -> (new_row | None, changes)``: ``None`` drops the row,
+        unchanged rows are copied byte for byte. The file goes through a
+        clonoth_fs temp file and replace. Other writers only append (another
+        process may add a line meanwhile), so the rewrite is redone when the
+        file grew while it was being copied. Returns the number of changes.
+        """
+        path = self._data_dir / f"{session_id}.jsonl"
+        if not path.is_file():
+            return 0
+        for _ in range(5):
+            size = path.stat().st_size
+            changes = 0
+            dst, tmp = open_temp(path)
+            committed = False
+            try:
+                with open(path, "rb") as src:
+                    for raw in src:
+                        line = raw.decode("utf-8", errors="replace")
+                        if line.strip():
+                            try:
+                                row = json.loads(line)
+                            except json.JSONDecodeError:
+                                row = None
+                            if isinstance(row, dict):
+                                new_row, n = transform(row)
+                                if n:
+                                    changes += n
+                                    if new_row is None:
+                                        continue
+                                    raw = (json.dumps(new_row, ensure_ascii=False) + "\n").encode("utf-8")
+                        dst.write(raw)
+                if not changes:
+                    return 0
+                if path.stat().st_size == size:
+                    commit_temp(dst, tmp, path)
+                    committed = True
+            finally:
+                if not committed:
+                    discard_temp(dst, tmp)
+            if committed:
+                break
+        else:
+            return 0
+        self.invalidate_cache(session_id)
+        return changes
+
     def remove_messages(self, session_id: str, message_ids: set[str] | list[str]) -> int:
         """Atomically remove targeted rows without truncating a large session's head."""
         ids = set(message_ids)
-        path = self._data_dir / f"{session_id}.jsonl"
-        if not ids or not path.is_file():
+        if not ids:
             return 0
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        removed = 0
-        try:
-            with open(path, "r", encoding="utf-8") as src, open(tmp, "w", encoding="utf-8") as dst:
-                for line in src:
-                    if line.strip():
-                        try:
-                            row = json.loads(line)
-                        except json.JSONDecodeError:
-                            row = None
-                        if isinstance(row, dict) and row.get("id") in ids:
-                            removed += 1
-                            continue
-                    dst.write(line)
-            if removed:
-                os.replace(tmp, path)
-        finally:
-            if tmp.exists():
-                tmp.unlink()
-        if removed:
-            self.invalidate_cache(session_id)
-        return removed
+        return self._rewrite_rows(session_id, lambda row: (None, 1) if row.get("id") in ids else (row, 0))
 
     def update_message(self, session_id: str, msg_id: str, new_data: dict) -> bool:
         """按 id 替换 session 中的一条消息。
