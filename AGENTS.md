@@ -33,17 +33,17 @@ Production deployments use PM2. The main process is `clonoth_runtime.py` (spawns
 ## Testing
 
 ```bash
-# Run all tests
-pytest
+# Backend tests; results in test-results/check-<timestamp>/ (latest 5 kept)
+python scripts/check.py
 
-# Run a specific test
-pytest tests/test_hooks.py -v
+# Run specific tests
+python scripts/check.py --suite backend tests/test_hooks.py
 
 # Syntax-check a file before committing
 python3.11 -c "import py_compile; py_compile.compile('path/to/file.py', doraise=True)"
 ```
 
-Always run `py_compile` on modified files before committing.
+Always run `py_compile` on modified files before committing. Tests must stay offline: `tests/conftest.py` blocks non-loopback connections and service ports (8765, 18080) in the test process and its Python subprocesses; tests that truly need the network are marked `@pytest.mark.allow_network` and only run with `CLONOTH_TEST_NETWORK=1`. Dev dependencies: `requirements-dev.txt`.
 
 ## Code Style
 
@@ -71,7 +71,7 @@ Inbound message → Supervisor creates Task → Engine executes Node → Tool ca
 
 - Regular nodes: One-shot execution per task.
 - Persistent nodes (`persistent: true` in YAML): Long-lived agents with accumulating context, own memory namespace, and compression support.
-- System nodes (compaction, summarization, memory extraction): declared by their owning built-in plugins via PLUGIN_META.nodes; declaration files live in `engine/builtin/nodes/`. `engine/system_nodes/` remains only as a legacy fallback directory.
+- System nodes (compaction, summarization, memory extraction): declared by their owning built-in plugins via PLUGIN_META.nodes; declaration files live in `engine/builtin/nodes/`.
 
 ### Dispatch Modes
 
@@ -83,8 +83,8 @@ Inbound message → Supervisor creates Task → Engine executes Node → Tool ca
 
 | Path | Purpose |
 |---|---|
-| `main.py` | Entry point |
-| `clonoth_runtime.py` | Runtime bootstrap (Supervisor → Engine) |
+| `main.py` | Entry point (launcher; restarts Supervisor on exit code 75) |
+| `clonoth_runtime.py` | Runtime config loading (`config/runtime.yaml`) |
 | `supervisor/task_router.py` | Core task routing, completion handling, turn summary triggering |
 | `supervisor/task_store.py` | Task persistence, session management, inbound dispatch |
 | `supervisor/api.py` | HTTP API endpoints (admin, inbound, tasks) |
@@ -95,7 +95,8 @@ Inbound message → Supervisor creates Task → Engine executes Node → Tool ca
 | `engine/turn_summary.py` | Turn-level summarization |
 | `engine/conversation_store.py` | Conversation JSONL read/write |
 | `engine/hooks/registry.py` | Hook registration and dispatch |
-| `providers/llm_call.py` | Unified LLM call with retry/fallback |
+| `engine/inference/llm_call.py` | Unified LLM call with retry (fallback via `engine/builtin/fallback_provider.py`) |
+| `clonoth_channels.py` | Channel scheme: channels, role slots, node models, per-role fallbacks (main / image / image_gpt) |
 | `config/nodes/*.yaml` | Node definitions (model, tools, personality) |
 | `data/config.yaml` | Runtime configuration |
 | `data/policy.yaml` | Approval and security policies |
@@ -147,7 +148,7 @@ Create `tools/<name>.py` with JSON stdin/stdout protocol. Or use `create_or_upda
 
 ### New Node
 
-Create `config/nodes/<name>.yaml` with required fields: `id`, `name`, `description`, `system_prompt`. Optional: `model`, `provider`, `tool_access`, `persistent`, `memory_book`.
+Create `config/nodes/<name>.yaml` with required fields: `id`, `name`, `description`, `type`. Optional: `tool_access`, `persistent`, `memory_book`, `preset`. The model is chosen in the settings node editor (`data/config.yaml` `node_models`). The system prompt lives in a prompt preset `config/prompts/<name>.yaml` (private) / `<name>.example.yaml` (shipped template), bound by node id or `preset: <id>`; nodes must not carry a `prompt` field (loading fails and points to `scripts/migrate_prompts_to_presets.py`). Shared text goes in fragments `config/prompts/fragments/<name>.md` referenced by `fragment:` entries. See docs/configuration.md "提示词预设".
 
 ### New Hook Plugin
 

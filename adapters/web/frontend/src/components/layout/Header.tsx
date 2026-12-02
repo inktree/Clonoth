@@ -7,11 +7,12 @@ import { useEffect, useState } from 'react';
 
 import { getActiveNode, getAppConfig, getNodes, getSessionWorkspace } from '../../api/supervisorClient';
 import { usePluginsStore } from '../../store/pluginsStore';
-import { useSettingsStore } from '../../store/settingsStore';
+import { sessionNodeFor, useSettingsStore } from '../../store/settingsStore';
 import { useViewStore } from '../../store/viewStore';
 import { Button, Icon } from '../common';
 import { PluginSlotHost } from '../plugins/PluginSlotHost';
 import { SessionConfigModal } from '../settings/SessionConfigModal';
+import { HeaderBar } from './HeaderBar';
 
 interface HeaderProps {
   title: string;
@@ -24,10 +25,11 @@ interface HeaderProps {
 
 export const Header = ({ title, sessionId, isGenerating, onTitleChange, viewingChildNodeId, onExitChildSession }: HeaderProps) => {
   const {
-    adminToken, availableNodes, activeNodeId, entryNodeId, activeEffectiveModel,
-    setActiveNode, setGlobalConfig, setAvailableNodes,
+    adminToken, availableNodes,
+    setSessionNode, setChannelConfig, setAvailableNodes,
   } = useSettingsStore();
-  const displayNodeId = activeNodeId || entryNodeId || '';
+  const sessionNode = useSettingsStore((state) => sessionNodeFor(state, sessionId));
+  const displayNodeId = sessionNode?.nodeId || '';
   const activeNode = availableNodes.find(n => n.id === displayNodeId);
   const [configModalFocus, setConfigModalFocus] = useState<'node' | 'model' | 'workspace' | 'title' | null>(null);
   const [draftTitle, setDraftTitle] = useState(title);
@@ -40,7 +42,7 @@ export const Header = ({ title, sessionId, isGenerating, onTitleChange, viewingC
   useEffect(() => { setDraftTitle(title); }, [title]);
 
   // 后端 /active_node 返回已解析的有效模型；Header 不再自行拼 fallback。
-  const displayModel = activeEffectiveModel || '(默认)';
+  const displayModel = sessionNode?.effectiveModel || '(默认)';
 
   const openSessionConfigModal = (focus: 'node' | 'model' | 'workspace' | 'title') => {
     if (focus === 'title') {
@@ -64,21 +66,21 @@ export const Header = ({ title, sessionId, isGenerating, onTitleChange, viewingC
     if (!sessionId || sessionId === 'no-session') return;
     getActiveNode(sessionId)
       .then(r => {
-        setActiveNode(r.node_id, r.is_override, r.default_node_id, {
+        setSessionNode(sessionId, r.node_id, r.is_override, r.default_node_id, {
           provider: r.effective_provider || '',
           model: r.effective_model || '',
           baseUrl: r.effective_base_url || '',
         });
       })
       .catch(() => {});
-  }, [sessionId, setActiveNode]);
+  }, [sessionId, setSessionNode]);
 
   // Fetch global config once
   useEffect(() => {
     getAppConfig()
-      .then(r => setGlobalConfig(r.openai?.model || '', r.openai?.base_url || '', r.provider_models || {}))
+      .then(r => setChannelConfig(r.channels || []))
       .catch(() => {});
-  }, [setGlobalConfig]);
+  }, [setChannelConfig]);
 
   // Load nodes if needed
   useEffect(() => {
@@ -99,12 +101,50 @@ export const Header = ({ title, sessionId, isGenerating, onTitleChange, viewingC
       .catch(() => setWorkspaceName(''));
   }, [sessionId, adminToken, setWorkspaceName]);
 
+  const headerActions = (
+    <>
+      {viewingChildNodeId && onExitChildSession && (
+        <Button className="h-7 px-2 text-[0.6rem]" onClick={onExitChildSession} variant="ghost">
+          {/* [2026-06-03] Why: child-session view temporarily replaces the parent
+              message list. How: show an explicit return action in the header.
+              Purpose: users can leave the child stream without selecting the parent
+              conversation again from the sidebar. */}
+          <Icon name="arrow_back" size={14} /> 返回父会话
+        </Button>
+      )}
+
+      {/* [AutoC 2026-08-22] Plugin panel entries — one button per declared panel,
+          toggling the same overlay channel the workspace file tree uses. */}
+      {pluginPanels.map((panel) => (
+        <button
+          key={panel.key}
+          className="inline-flex h-7 shrink-0 items-center gap-1 px-2 font-mono text-[0.6rem] text-[var(--duties-secondary)] transition-colors hover:text-[var(--duties-text)]"
+          onClick={() => {
+            const { panelOverlay, setPanelOverlay } = useViewStore.getState();
+            const { setRightPanelOpen } = useSettingsStore.getState();
+            if (panelOverlay.right === panel.key) {
+              setPanelOverlay('right', null);
+            } else {
+              setPanelOverlay('right', panel.key);
+              setRightPanelOpen(true);
+            }
+          }}
+          title={`打开插件面板：${panel.title}`}
+          type="button"
+        >
+          <Icon name="extension" size={13} />
+          <span className="hidden sm:inline">{panel.title}</span>
+        </button>
+      ))}
+
+      {/* Reserved slot: plugins may append small header widgets. */}
+      <PluginSlotHost slot="header_actions" />
+    </>
+  );
+
   return (
     <>
-      <header className="px-3 py-2 sm:px-4 sm:py-3">
-      <div className="mx-auto flex max-w-3xl items-center justify-between gap-2">
-        {/* Left: title + badges */}
-        <div className="min-w-0 flex-1">
+      <HeaderBar actions={headerActions}>
           {/* [2026-06-03] Why: the child-view title is derived from childNodes and
               should not edit the parent conversation title. How: disable the title
               click affordance while viewingChildNodeId is present. Purpose: the
@@ -162,52 +202,10 @@ export const Header = ({ title, sessionId, isGenerating, onTitleChange, viewingC
               <span>{displayModel}</span>
             </span>
           </div>
-        </div>
-
-        {/* Right: action buttons */}
-        <div className="flex items-center gap-2">
-          {viewingChildNodeId && onExitChildSession && (
-            <Button className="h-7 px-2 text-[0.6rem]" onClick={onExitChildSession} variant="ghost">
-              {/* [2026-06-03] Why: child-session view temporarily replaces the parent
-                  message list. How: show an explicit return action in the header.
-                  Purpose: users can leave the child stream without selecting the parent
-                  conversation again from the sidebar. */}
-              <Icon name="arrow_back" size={14} /> 返回父会话
-            </Button>
-          )}
-
-          {/* [AutoC 2026-08-22] Plugin panel entries — one button per declared panel,
-              toggling the same overlay channel the workspace file tree uses. */}
-          {pluginPanels.map((panel) => (
-            <button
-              key={panel.key}
-              className="inline-flex h-7 shrink-0 items-center gap-1 px-2 font-mono text-[0.6rem] text-[var(--duties-secondary)] transition-colors hover:text-[var(--duties-text)]"
-              onClick={() => {
-                const { panelOverlay, setPanelOverlay } = useViewStore.getState();
-                const { setRightPanelOpen } = useSettingsStore.getState();
-                if (panelOverlay.right === panel.key) {
-                  setPanelOverlay('right', null);
-                } else {
-                  setPanelOverlay('right', panel.key);
-                  setRightPanelOpen(true);
-                }
-              }}
-              title={`打开插件面板：${panel.title}`}
-              type="button"
-            >
-              <Icon name="extension" size={13} />
-              <span className="hidden sm:inline">{panel.title}</span>
-            </button>
-          ))}
-
-          {/* Reserved slot: plugins may append small header widgets. */}
-          <PluginSlotHost slot="header_actions" />
-        </div>
-      </div>
-    </header>
+      </HeaderBar>
       {/* Title edit modal */}
       {configModalFocus === 'title' && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={() => setConfigModalFocus(null)}>
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--duties-overlay)]" onClick={() => setConfigModalFocus(null)}>
           <div className="w-full max-w-sm border border-[var(--duties-border)] bg-[var(--duties-panel)] p-4 shadow-lg" onClick={(e) => e.stopPropagation()}>
             <p className="mb-3 font-mono text-[0.6rem] uppercase tracking-[0.2em] text-[var(--duties-tertiary)]">编辑对话标题</p>
             <input

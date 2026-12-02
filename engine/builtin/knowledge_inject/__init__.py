@@ -29,12 +29,14 @@ import re
 import shutil
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from clonoth_runtime import get_int
+from clonoth_fs import atomic_write_json, atomic_write_text, atomic_write_yaml
+from clonoth_runtime import get_int, load_yaml_dict, local_or_template
 from engine.node import Node
 from engine.conversation_store import is_dynamic_context
 from engine.faces.prompt_sections import content_sha1
@@ -121,23 +123,6 @@ _ASCII_STOP_KEYWORDS = {
     "ok", "ip", "os", "ui", "io", "db", "js", "py", "ts", "sh", "fs",
 }
 
-_ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
-    "firebase": ("fb", "firebase", "firebasevertex", "firebasevertexai", "fb家园", "firebase家园", "firebase ai"),
-    "argon": ("4a", "4ag", "gemini-4-argon", "gemini 4 argon", "gemini4a", "vertex 4a", "[v]gemini-4-argon", "argon", "破4a"),
-    "zoaholic": ("zoa", "zoaholic", "家园反代"),
-    "aistudio": ("ais", "aistudio", "ai studio", "aistudio-科研区"),
-    "sillytavern": ("st", "sillytavern", "酒馆"),
-    "claude_code": ("cc", "claude code", "claude-code", "claude官cc", "claude官 cc"),
-    "novelai": ("nai", "novelai", "novel ai"),
-    "uau": ("uau", "uuau", "uau_outputtool", "uas"),
-    "toolcall": ("toolcall", "tool_call", "纯toolcall", "toolcall破限", "toolcall引导", "工具调用"),
-}
-
-_CORROBORATE_TERMS = (
-    "反代", "预设", "网关", "渠道", "代理", "破甲", "流式", "appcheck", "app check",
-)
-
-
 def _ascii_boundary_pattern(term: str) -> str:
     esc = re.escape(term.lower())
     if re.fullmatch(r"[a-zA-Z0-9_]+", term):
@@ -145,23 +130,59 @@ def _ascii_boundary_pattern(term: str) -> str:
     return esc
 
 
-_ALIAS_GROUP_PATTERNS: dict[str, re.Pattern[str]] = {
-    group: re.compile(
-        "|".join(_ascii_boundary_pattern(t) for t in sorted(terms, key=len, reverse=True)),
-        re.IGNORECASE,
-    )
-    for group, terms in _ALIAS_GROUPS.items()
-}
-
-_TERM_TO_ALIAS_GROUP: dict[str, str] = {
-    t.lower(): group
-    for group, terms in _ALIAS_GROUPS.items()
-    for t in terms
-}
+# 关键词别名表是部署方的领域词汇，不写在代码里：config/knowledge_aliases.yaml（私有，不入库），
+# 缺失时用入库模板 config/knowledge_aliases.example.yaml（格式见模板注释）。
+ALIASES_CONFIG = Path("config") / "knowledge_aliases.yaml"
 
 
-def _resolve_alias_group(raw_kw: str) -> str | None:
-    return _TERM_TO_ALIAS_GROUP.get(raw_kw.lower().strip())
+@dataclass(frozen=True)
+class KeywordAliases:
+    """别名组（同组叫法互相等价、合并为一个概念）与佐证词（多概念共现过滤的辅助词）。"""
+
+    patterns: dict[str, re.Pattern[str]] = field(default_factory=dict)
+    term_group: dict[str, str] = field(default_factory=dict)
+    corroborate: tuple[str, ...] = ()
+
+    @classmethod
+    def parse(cls, raw: dict[str, Any] | None) -> "KeywordAliases":
+        raw = raw if isinstance(raw, dict) else {}
+        groups_raw = raw.get("groups") if isinstance(raw.get("groups"), dict) else {}
+        groups = {
+            str(name): terms
+            for name, items in groups_raw.items()
+            if (terms := [str(t).strip() for t in (items or []) if str(t).strip()])
+        }
+        corroborate = raw.get("corroborate") if isinstance(raw.get("corroborate"), list) else []
+        return cls(
+            patterns={
+                name: re.compile(
+                    "|".join(_ascii_boundary_pattern(t) for t in sorted(terms, key=len, reverse=True)),
+                    re.IGNORECASE,
+                )
+                for name, terms in groups.items()
+            },
+            term_group={t.lower(): name for name, terms in groups.items() for t in terms},
+            corroborate=tuple(str(t).strip().lower() for t in corroborate if str(t).strip()),
+        )
+
+    def group_of(self, raw_kw: str) -> str | None:
+        return self.term_group.get(raw_kw.lower().strip())
+
+
+_aliases_cache: dict[Path, tuple[int, KeywordAliases]] = {}
+
+
+def load_keyword_aliases(workspace_root: Path) -> KeywordAliases:
+    """本地 config/knowledge_aliases.yaml 优先、缺失用模板；都没有则没有别名。按 mtime 缓存。"""
+    path = local_or_template(Path(workspace_root) / ALIASES_CONFIG)
+    if path is None:
+        return KeywordAliases()
+    mtime = path.stat().st_mtime_ns
+    cached = _aliases_cache.get(path)
+    if cached is None or cached[0] != mtime:
+        cached = (mtime, KeywordAliases.parse(load_yaml_dict(path)))
+        _aliases_cache[path] = cached
+    return cached[1]
 
 
 _ID_BOILERPLATE_TOKENS = {
@@ -174,7 +195,9 @@ _ID_BOILERPLATE_TOKENS = {
 }
 
 
-def _extract_compound_subtokens(entry_id: str, keywords: list[str]) -> list[tuple[str, re.Pattern[str]]]:
+def _extract_compound_subtokens(
+    entry_id: str, keywords: list[str], aliases: KeywordAliases,
+) -> list[tuple[str, re.Pattern[str]]]:
     """Extract atomic ASCII/alphanumeric technical sub-tokens from snake_case id and compound keywords."""
     seen: set[str] = {k.lower().strip() for k in keywords}
     tokens: list[tuple[str, re.Pattern[str]]] = []
@@ -184,14 +207,14 @@ def _extract_compound_subtokens(entry_id: str, keywords: list[str]) -> list[tupl
             tok = raw_tok.lower()
             if len(tok) < 2 or tok in seen or tok in _ASCII_STOP_KEYWORDS or tok in _ID_BOILERPLATE_TOKENS:
                 continue
-            if len(tok) == 2 and tok not in _TERM_TO_ALIAS_GROUP:
+            if len(tok) == 2 and tok not in aliases.term_group:
                 continue
             if re.fullmatch(r"v\d+", tok):
                 continue
             seen.add(tok)
-            group = _resolve_alias_group(tok)
+            group = aliases.group_of(tok)
             pat = (
-                _ALIAS_GROUP_PATTERNS[group]
+                aliases.patterns[group]
                 if group
                 else re.compile(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", re.IGNORECASE)
             )
@@ -200,7 +223,7 @@ def _extract_compound_subtokens(entry_id: str, keywords: list[str]) -> list[tupl
     return tokens
 
 
-def is_valid_keyword(kw: str) -> bool:
+def is_valid_keyword(kw: str, aliases: KeywordAliases) -> bool:
     """Reject broad literal triggers while preserving explicit regex and domain slang."""
     kw = kw.strip()
     if not kw:
@@ -210,7 +233,7 @@ def is_valid_keyword(kw: str) -> bool:
     if re.fullmatch(r"[\d\W_]+", kw):
         return False
     kw_low = kw.lower()
-    if kw_low in _TERM_TO_ALIAS_GROUP:
+    if kw_low in aliases.term_group:
         return True
     if kw.isascii():
         if len(kw) <= 1 or kw_low in _ASCII_STOP_KEYWORDS:
@@ -219,18 +242,18 @@ def is_valid_keyword(kw: str) -> bool:
     return kw not in _GENERIC_STOP_KEYWORDS
 
 
-def compile_keyword(kw: str) -> re.Pattern[str] | str:
+def compile_keyword(kw: str, aliases: KeywordAliases) -> re.Pattern[str] | str:
     """Compile a skill or memory keyword entry with alias expansion and short-ASCII boundaries."""
     kw = (kw or "").strip()
-    if not is_valid_keyword(kw):
+    if not is_valid_keyword(kw, aliases):
         return ""
     if kw.startswith("/"):
         last_slash = kw.rfind("/")
         if last_slash > 0:
             pattern = kw[1:last_slash]
-            alias_group = _resolve_alias_group(pattern)
+            alias_group = aliases.group_of(pattern)
             if alias_group and not re.search(r"[\\.*+?^$|{}\[\]()]", pattern):
-                return _ALIAS_GROUP_PATTERNS[alias_group]
+                return aliases.patterns[alias_group]
             flags_str = kw[last_slash + 1:]
             flags = 0
             if "i" in flags_str:
@@ -243,9 +266,9 @@ def compile_keyword(kw: str) -> re.Pattern[str] | str:
                 return re.compile(pattern, flags)
             except re.error:
                 pass
-    alias_group = _resolve_alias_group(kw)
+    alias_group = aliases.group_of(kw)
     if alias_group:
-        return _ALIAS_GROUP_PATTERNS[alias_group]
+        return aliases.patterns[alias_group]
     if re.fullmatch(r"[a-zA-Z0-9_]+", kw):
         return re.compile(_ascii_boundary_pattern(kw), re.IGNORECASE)
     return kw.lower()
@@ -432,6 +455,7 @@ def load_skill_catalog(workspace_root: Path, *, _use_cache: bool = True) -> list
     if not skills_dir.exists() or not skills_dir.is_dir():
         return []
 
+    aliases = load_keyword_aliases(workspace_root)
     items: list[dict[str, Any]] = []
     for skill_md in sorted(skills_dir.glob("*/SKILL.md")):
         try:
@@ -451,7 +475,7 @@ def load_skill_catalog(workspace_root: Path, *, _use_cache: bool = True) -> list
                 raw_keywords = [str(k).strip() for k in raw_kw if isinstance(k, str) and str(k).strip()]
             elif isinstance(raw_kw, str) and raw_kw.strip():
                 raw_keywords = [raw_kw.strip()]
-            keywords = [k for k in raw_keywords if is_valid_keyword(k)]
+            keywords = [k for k in raw_keywords if is_valid_keyword(k, aliases)]
 
             order = 0
             if isinstance(meta.get("order"), (int, float)):
@@ -485,7 +509,7 @@ def load_skill_catalog(workspace_root: Path, *, _use_cache: bool = True) -> list
                 "path": skill_md.relative_to(workspace_root).as_posix(),
                 "strategy": strategy,
                 "keywords": keywords,
-                "compiled_keywords": [compile_keyword(k) for k in keywords],
+                "compiled_keywords": [compile_keyword(k, aliases) for k in keywords],
                 "order": order,
                 "priority": priority,
                 "scan_depth": scan_depth,
@@ -542,11 +566,7 @@ def load_skill_pins(workspace_root: Path) -> dict[str, list[str]]:
 
 def save_skill_pins(workspace_root: Path, data: dict[str, list[str]]) -> None:
     """Atomically write data/knowledge_inject/skill_pins.yaml and drop the read cache."""
-    p = workspace_root / "data" / "knowledge_inject" / "skill_pins.yaml"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".yaml.tmp")
-    tmp.write_text(yaml.safe_dump(data, sort_keys=True, allow_unicode=True), encoding="utf-8")
-    tmp.replace(p)
+    atomic_write_yaml(workspace_root / "data" / "knowledge_inject" / "skill_pins.yaml", data)
     _skill_pins_cache["mtime"] = -1.0
 
 
@@ -567,7 +587,7 @@ def build_skill_messages(
     # one injection implementation.
     skill_static, skill_dynamic, _memory_static, _memory_dynamic = build_knowledge_messages(
         workspace_root,
-        normalize_skill_entries(load_skill_catalog(workspace_root)),
+        normalize_skill_entries(load_skill_catalog(workspace_root), load_keyword_aliases(workspace_root)),
         node_id=node_id,
         instruction_text=instruction_text,
         history=history,
@@ -629,9 +649,7 @@ def _flush_hit_cache(workspace_root: Path | None = None) -> None:
         if workspace_root is None:
             return
         try:
-            p = _hit_cache_path(workspace_root)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(_json.dumps(_hit_cache), encoding="utf-8")
+            atomic_write_json(_hit_cache_path(workspace_root), _hit_cache)
             _hit_cache_dirty = False
             _hit_cache_last_flush = time.monotonic()
         except Exception:
@@ -772,7 +790,7 @@ def _tool_memory_ns(ctx: Any) -> str:
     """Namespace for memory tools, from the ToolContext."""
     from clonoth_runtime import load_runtime_config
 
-    _ns_extra = getattr(ctx, "node_extra", None) or getattr(ctx, "_node_extra", None) or {}
+    _ns_extra = getattr(ctx, "_node_extra", None) or {}
     _ctx_node_id = ctx.node_id or getattr(ctx, "_node_id", "") or ""
     try:
         _cfg = load_runtime_config(ctx.workspace_root)
@@ -809,6 +827,7 @@ def load_memory_catalog(
     if not mem_dir.exists() or not mem_dir.is_dir():
         return []
 
+    aliases = load_keyword_aliases(workspace_root)
     items: list[dict[str, Any]] = []
     for yaml_path in sorted(mem_dir.glob("*.yaml")):
         try:
@@ -843,7 +862,7 @@ def load_memory_catalog(
                     ]
                 elif isinstance(raw_kw, str) and raw_kw.strip():
                     raw_keywords = [raw_kw.strip()]
-                keywords = [k for k in raw_keywords if is_valid_keyword(k)]
+                keywords = [k for k in raw_keywords if is_valid_keyword(k, aliases)]
 
                 constant = bool(entry.get("constant", False))
                 priority = 0
@@ -872,7 +891,7 @@ def load_memory_catalog(
                     "id": eid,
                     "keywords": keywords,
                     "has_raw_keywords": bool(raw_keywords),
-                    "compiled_keywords": [compile_keyword(k) for k in keywords],
+                    "compiled_keywords": [compile_keyword(k, aliases) for k in keywords],
                     "content": content,
                     "constant": constant,
                     "priority": priority,
@@ -921,7 +940,7 @@ def build_memory_messages(
     # disabled. Purpose: keep public memory message behavior compatible.
     _skill_static, _skill_dynamic, memory_static, memory_dynamic = build_knowledge_messages(
         workspace_root,
-        normalize_memory_entries(load_memory_catalog(workspace_root)),
+        normalize_memory_entries(load_memory_catalog(workspace_root), load_keyword_aliases(workspace_root)),
         node_id=node_id,
         instruction_text=instruction_text,
         history=history,
@@ -967,7 +986,7 @@ def _as_int(value: Any, default: int = 0) -> int:
     return default
 
 
-def normalize_skill_entries(catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def normalize_skill_entries(catalog: list[dict[str, Any]], aliases: KeywordAliases) -> list[dict[str, Any]]:
     """Map skill catalog entries to the unified knowledge-entry dictionary."""
     # Why: skill and memory now share filtering, matching, budgeting, and
     # rendering orchestration. How: convert skill-specific fields into the
@@ -981,7 +1000,7 @@ def normalize_skill_entries(catalog: list[dict[str, Any]]) -> list[dict[str, Any
             continue
 
         raw_keywords = _as_string_list(raw.get("keywords"))
-        keywords = [kw for kw in raw_keywords if is_valid_keyword(kw)]
+        keywords = [kw for kw in raw_keywords if is_valid_keyword(kw, aliases)]
         raw_strategy = str(raw.get("strategy") or "normal").strip().lower()
         if raw_strategy == "constant":
             strategy = "constant"
@@ -996,7 +1015,7 @@ def normalize_skill_entries(catalog: list[dict[str, Any]]) -> list[dict[str, Any
 
         compiled_kw = raw.get("compiled_keywords")
         if not isinstance(compiled_kw, list) or len(compiled_kw) != len(keywords):
-            compiled_kw = [compile_keyword(kw) for kw in keywords]
+            compiled_kw = [compile_keyword(kw, aliases) for kw in keywords]
 
         entries.append({
             "id": name,
@@ -1020,7 +1039,7 @@ def normalize_skill_entries(catalog: list[dict[str, Any]]) -> list[dict[str, Any
     return entries
 
 
-def normalize_memory_entries(catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def normalize_memory_entries(catalog: list[dict[str, Any]], aliases: KeywordAliases) -> list[dict[str, Any]]:
     """Map memory catalog entries to the unified knowledge-entry dictionary."""
     # Keywordless non-constant memories remain discoverable through a static index.
     entries: list[dict[str, Any]] = []
@@ -1036,7 +1055,7 @@ def normalize_memory_entries(catalog: list[dict[str, Any]]) -> list[dict[str, An
             continue
 
         raw_keywords = _as_string_list(raw.get("keywords"))
-        keywords = [kw for kw in raw_keywords if is_valid_keyword(kw)]
+        keywords = [kw for kw in raw_keywords if is_valid_keyword(kw, aliases)]
         if bool(raw.get("constant", False)):
             strategy = "constant"
         elif keywords:
@@ -1048,7 +1067,7 @@ def normalize_memory_entries(catalog: list[dict[str, Any]]) -> list[dict[str, An
 
         compiled_kw = raw.get("compiled_keywords")
         if not isinstance(compiled_kw, list) or len(compiled_kw) != len(keywords):
-            compiled_kw = [compile_keyword(kw) for kw in keywords]
+            compiled_kw = [compile_keyword(kw, aliases) for kw in keywords]
 
         entries.append({
             "id": memory_id,
@@ -1138,6 +1157,7 @@ def _matched_entry_concepts(
     scan_text: str,
     active_groups: set[str],
     active_corroborate: set[str],
+    aliases: KeywordAliases,
 ) -> set[str]:
     """Return matched concept tags for a keyword-activated entry."""
     text_lower = scan_text.lower()
@@ -1152,12 +1172,12 @@ def _matched_entry_concepts(
             continue
         raw_kw = keywords[idx] if idx < len(keywords) else str(comp)
         core = raw_kw[1:raw_kw.rfind("/")] if (raw_kw.startswith("/") and raw_kw.rfind("/") > 0) else raw_kw
-        group = _resolve_alias_group(core)
+        group = aliases.group_of(core)
         concepts.add(f"group:{group}" if group else f"kw:{core.lower().strip()}")
 
     has_primary_hit = bool(concepts)
     if str(entry.get("book") or "") != "people":
-        for sub_tag, sub_pat in _extract_compound_subtokens(str(entry.get("id") or ""), keywords):
+        for sub_tag, sub_pat in _extract_compound_subtokens(str(entry.get("id") or ""), keywords, aliases):
             if sub_pat.search(scan_text):
                 concepts.add(sub_tag)
         # Entries matched only via derived compound subtokens require at least 2 distinct subtoken/group hits
@@ -1172,7 +1192,7 @@ def _matched_entry_concepts(
     head_text = f"{entry.get('id') or ''} {' '.join(keywords)} {first_lines}".lower()
     for group in active_groups:
         tag = f"group:{group}"
-        if tag not in concepts and _ALIAS_GROUP_PATTERNS[group].search(head_text):
+        if tag not in concepts and aliases.patterns[group].search(head_text):
             concepts.add(tag)
     for term in active_corroborate:
         if f"kw:{term}" not in concepts and term in head_text:
@@ -1188,9 +1208,13 @@ def _classify_and_match_entries(
     *,
     instruction_text: str = "",
     history: list[dict[str, Any]] | None = None,
+    record_hits: bool = True,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Classify entries and run keyword activation with multi-concept co-occurrence filtering."""
+    """Classify entries and run keyword activation with multi-concept co-occurrence filtering.
+
+    record_hits=False（提示词预览）只计算命中，不写 last_hit 缓存。"""
     buckets = _new_buckets()
+    aliases = load_keyword_aliases(workspace_root)
     pending_memory_hits: list[tuple[dict[str, Any], set[str]]] = []
     scan_cache: dict[int, tuple[str, set[str], set[str]]] = {}
 
@@ -1198,8 +1222,8 @@ def _classify_and_match_entries(
         if depth not in scan_cache:
             st = build_scan_text(instruction_text, history, depth)
             st_low = st.lower()
-            act_groups = {g for g, rx in _ALIAS_GROUP_PATTERNS.items() if rx.search(st)}
-            act_corr = {t for t in _CORROBORATE_TERMS if t in st_low}
+            act_groups = {g for g, rx in aliases.patterns.items() if rx.search(st)}
+            act_corr = {t for t in aliases.corroborate if t in st_low}
             scan_cache[depth] = (st, act_groups, act_corr)
         return scan_cache[depth]
 
@@ -1224,13 +1248,13 @@ def _classify_and_match_entries(
                 if match_keywords(list(entry.get("compiled_keywords") or []), scan_text):
                     buckets["skill_active"].append(entry)
             elif kind == "memory":
-                concepts = _matched_entry_concepts(entry, scan_text, active_groups, active_corr)
+                concepts = _matched_entry_concepts(entry, scan_text, active_groups, active_corr, aliases)
                 if concepts:
                     pending_memory_hits.append((entry, concepts))
 
     # Multi-concept co-occurrence pruning for non-people memories:
     # When multi-concept matches (score >= 2) exist, drop score==1 entries whose single concept
-    # is shared by multiple entries (e.g. generic 'zoa' or '4a' fan-out).
+    # is shared by multiple entries (e.g. one alias group fanning out to many memories).
     non_people_scores = [
         len(c) for e, c in pending_memory_hits if str(e.get("book") or "") != "people"
     ]
@@ -1258,7 +1282,7 @@ def _classify_and_match_entries(
         buckets["memory_active"].append(entry)
         matched_memories.append(entry)
 
-    if matched_memories:
+    if matched_memories and record_hits:
         _record_hits(workspace_root, matched_memories)
 
     return buckets
@@ -1550,6 +1574,7 @@ def build_knowledge_messages(
     knowledge_max_budget_chars: int = 0,
     skill_inline_max_chars: int = 6000,
     memory_inline_max_chars: int = 2000,
+    record_hits: bool = True,
 ) -> tuple[list[dict[str, str]], list[dict[str, str]], list[dict[str, str]], list[dict[str, str]]]:
     """Build skill and memory messages from already-normalized entries."""
     # Why: build_knowledge_context and legacy wrappers need the same pipeline.
@@ -1571,6 +1596,7 @@ def build_knowledge_messages(
         filtered_entries,
         instruction_text=instruction_text,
         history=history,
+        record_hits=record_hits,
     )
     _sort_render_buckets(buckets)
 
@@ -1613,6 +1639,7 @@ def build_knowledge_context(
     *,
     skill_inline_max_chars: int = 6000,
     memory_inline_max_chars: int = 2000,
+    record_hits: bool = True,
 ) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
     """Return ``(skill_static, skill_dynamic, memory_static, memory_dynamic)``.
 
@@ -1627,7 +1654,8 @@ def build_knowledge_context(
     # injection pipeline. How: load skill and memory catalogs locally, normalize
     # them into one Entry shape, and render through build_knowledge_messages.
     # Purpose: keep prompt injection behavior stable while deleting the old files.
-    entries = normalize_skill_entries(load_skill_catalog(workspace_root))
+    aliases = load_keyword_aliases(workspace_root)
+    entries = normalize_skill_entries(load_skill_catalog(workspace_root), aliases)
     # [2026-05-28] namespace 隔离：从 node.extra 获取 memory_book，加载对应子目录的记忆。
     # 为什么：持久化子节点的记忆存储在 data/memory/{memory_book}/ 下。
     # 怎么改：传 memory_book 给 load_memory_catalog，让它扫描正确的目录。
@@ -1672,7 +1700,7 @@ def build_knowledge_context(
     if not mem_entries and not is_isolated_memory_namespace(_mb):
         # ponytail: fallback to root data/memory/ (never for isolated chats)
         mem_entries = load_memory_catalog(workspace_root, memory_book="")
-    entries.extend(normalize_memory_entries(mem_entries))
+    entries.extend(normalize_memory_entries(mem_entries, aliases))
 
     # [2026-09-04] Apply workspace pins and skill visibility. Why: private
     # skills must not leak through constant/keyword/INDEX paths, and pinned
@@ -1706,6 +1734,7 @@ def build_knowledge_context(
         knowledge_max_budget_chars=get_int(safe_runtime_cfg, "knowledge.max_budget_chars", 0, min_value=0),
         skill_inline_max_chars=get_int(safe_runtime_cfg, "skills.inline_max_chars", skill_inline_max_chars, min_value=0),
         memory_inline_max_chars=get_int(safe_runtime_cfg, "memory.inline_max_chars", memory_inline_max_chars, min_value=0),
+        record_hits=record_hits,
     )
 
 
@@ -1772,7 +1801,7 @@ async def create_or_update_skill(args: dict[str, Any], ctx: ToolContext) -> dict
             pass
 
     if keywords is not None:
-        keywords = [kw for kw in keywords if is_valid_keyword(kw)]
+        keywords = [kw for kw in keywords if is_valid_keyword(kw, load_keyword_aliases(ctx.workspace_root))]
     _caller_nid = str(getattr(ctx, "_caller_node_id", "") or ctx.node_id or getattr(ctx, "_node_id", "") or "").strip()
     _is_sys_mem_node = _caller_nid in ("system.memory_extractor", "system.dream")
     if _is_sys_mem_node:
@@ -1812,7 +1841,8 @@ async def create_or_update_skill(args: dict[str, Any], ctx: ToolContext) -> dict
         meta, body = parse_skill_frontmatter(content)
         if not isinstance(meta, dict):
             meta = {}
-        meta["keywords"] = [kw for kw in _as_string_list(meta.get("keywords")) if is_valid_keyword(kw)]
+        aliases = load_keyword_aliases(ctx.workspace_root)
+        meta["keywords"] = [kw for kw in _as_string_list(meta.get("keywords")) if is_valid_keyword(kw, aliases)]
         meta["name"] = name
         if description:
             meta["description"] = description
@@ -1997,13 +2027,7 @@ def _load_book(path: Path) -> dict[str, Any]:
 
 def _save_book(path: Path, data: dict[str, Any]) -> None:
     """Write a memory book yaml back to disk atomically."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = yaml.safe_dump(
-        data, sort_keys=False, allow_unicode=True, default_flow_style=False,
-    )
-    tmp = path.with_suffix(".yaml.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    atomic_write_yaml(path, data)
 
 
 def _invalidate_cache(workspace_root: Path, *, memory_book: str = "") -> None:
@@ -2057,7 +2081,8 @@ async def save_memory(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     elif isinstance(raw_keywords, str) and raw_keywords.strip():
         keywords = [raw_keywords.strip()]
 
-    keywords = [kw for kw in keywords if is_valid_keyword(kw)]
+    aliases = load_keyword_aliases(ctx.workspace_root)
+    keywords = [kw for kw in keywords if is_valid_keyword(kw, aliases)]
     constant = bool(args.get("constant", False))
     enabled = bool(args.get("enabled", True))
     _caller_nid = str(getattr(ctx, "_caller_node_id", "") or ctx.node_id or getattr(ctx, "_node_id", "") or "").strip()
@@ -2463,9 +2488,7 @@ def _get_skill_raw_endpoint(name: str, request: Any) -> dict[str, str]:
 
 def _update_skill_raw_endpoint(name: str, request: Any, payload: Any) -> dict[str, Any]:
     ws = _ws_root(request)
-    p = _skill_md_path(ws, name)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(str(payload.content), encoding="utf-8")
+    atomic_write_text(_skill_md_path(ws, name), str(payload.content))
     _SkillCache.invalidate(ws)
     return {"ok": True}
 
@@ -2479,8 +2502,7 @@ def _create_skill_endpoint(request: Any, payload: Any) -> dict[str, Any]:
     p = _skill_md_path(ws, ident)
     if p.exists():
         raise _http_exc(409, "Skill already exists")
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(str(getattr(payload, "content", "")), encoding="utf-8")
+    atomic_write_text(p, str(getattr(payload, "content", "")))
     _SkillCache.invalidate(ws)
     return {"ok": True}
 
@@ -2980,6 +3002,7 @@ class KnowledgeInjector:
             sctx.instruction,
             id(sctx.history),
             len(sctx.history),
+            bool(sctx.preview),
         )
         if self._cache_key == key and self._cache_val is not None:
             return self._cache_val
@@ -2990,6 +3013,7 @@ class KnowledgeInjector:
             sctx.history,
             sctx.runtime_cfg,
             task_context={**(sctx.task_context or {}), "workspace_name": sctx.workspace_name},
+            record_hits=not sctx.preview,
         )
         self._cache_key = key
         self._cache_val = result

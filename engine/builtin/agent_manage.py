@@ -14,6 +14,7 @@ from typing import Any
 
 import yaml
 
+from clonoth_fs import atomic_write_text, atomic_write_yaml
 from toolbox.context import ToolContext
 
 # ---------------------------------------------------------------------------
@@ -32,12 +33,12 @@ PLUGIN_META = {
     # 的默认内容模板。
 }
 
-# [2026-09-13] _worker 默认节点内容。字段与原插件声明一致；provider/model 留空
-# 表示跟随全局默认，用户可在设置页节点编辑器中修改这两个字段。
+# [2026-09-13] _worker 默认节点内容。用哪个渠道方案/模型在设置页节点编辑器里选
+# （存 data/config.yaml node_models），不写在节点文件里。
 WORKER_NODE_YAML = """id: _worker
 type: ai
 name: Temporary worker node
-description: Anonymous ephemeral child node invoked automatically by spawn_worker. Adjust provider and model in the settings node editor to change its default model.
+description: Anonymous ephemeral child node invoked automatically by spawn_worker. Pick its channel scheme and model in the settings node editor.
 persistent: false
 control_tools:
   - finish
@@ -48,13 +49,23 @@ tool_access:
   mode: all
   deny:
   - manage_memory:!list
-prompt: |
-  You are a capable assistant running inside a multi-agent system. Complete the task below, then submit your result.
-
-  {{instruction}}
-model: ""
-provider: ""
 delegate_targets: []
+"""
+
+
+# _worker 的默认提示词预设（入库模板是 config/prompts/_worker.example.yaml；没有模板的工作区由此生成私有文件）。
+WORKER_PRESET_YAML = """id: _worker
+name: Temporary worker node
+target: node
+entries:
+- id: main
+  name: 主提示词
+  role: system
+  content: |-
+    You are a capable assistant running inside a multi-agent system. Complete the task below, then submit your result.
+
+    {{instruction}}
+- slot: history
 """
 
 
@@ -66,11 +77,14 @@ def ensure_worker_node_yaml(workspace_root: Path) -> Path:
     _worker.yaml 物理文件作为唯一来源，移除插件声明；首次使用前由本函数生成
     默认内容。Purpose: 前端节点设置页可直接编辑临时子节点的渠道与模型。
     """
-    nodes_dir = Path(workspace_root) / "config" / "nodes"
-    nodes_dir.mkdir(parents=True, exist_ok=True)
-    target = nodes_dir / "_worker.yaml"
+    target = Path(workspace_root) / "config" / "nodes" / "_worker.yaml"
     if not target.exists():
-        target.write_text(WORKER_NODE_YAML, encoding="utf-8")
+        atomic_write_text(target, WORKER_NODE_YAML)
+    from clonoth_runtime import local_or_template
+    from engine.prompt_presets import preset_path
+    preset = preset_path(workspace_root, "_worker")
+    if local_or_template(preset) is None:
+        atomic_write_text(preset, WORKER_PRESET_YAML)
     return target
 
 
@@ -155,7 +169,7 @@ async def create_agent(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
 
     [2026-05-28] 工作流程：
     1. 读取模板节点（先 config/nodes/ 文件，再插件声明）
-    2. 替换 id / name / description / persistent / memory_book / provider 字段
+    2. 替换 id / name / description / persistent / memory_book 字段
     3. 写入 config/nodes/{name}.yaml
     4. 可选：追加到 caller_node_id 的 delegate_targets
     5. 创建 data/memory/{memory_book}/ 目录
@@ -175,7 +189,6 @@ async def create_agent(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     # memory_book 默认等于 name，用于记忆 namespace 子目录隔离
     memory_book = str(args.get("memory_book", "")).strip() or name
     persistent = bool(args.get("persistent", True))
-    provider = str(args.get("provider", "")).strip()
     caller_node_id = str(args.get("caller_node_id", "")).strip()
 
     workspace_root = ctx.workspace_root
@@ -208,8 +221,8 @@ async def create_agent(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     # memory_book 作为 extra 字段，会被 Node.load_node 收进 extra dict，
     # 供 save_memory 等插件通过 ToolContext._node_extra 零 IO 读取
     tmpl_data["memory_book"] = memory_book
-    if provider:
-        tmpl_data["provider"] = provider
+    for key in ("provider", "model", "base_url", "api_key"):
+        tmpl_data.pop(key, None)
 
     # Step 5: 审批守卫 + 写入新节点 yaml
     from toolbox._common import request_guard
@@ -222,11 +235,7 @@ async def create_agent(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
     if err is not None:
         return _err(err.get("error", "denied"), cancelled=bool(err.get("cancelled", False)))
 
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    target_path.write_text(
-        yaml.safe_dump(tmpl_data, default_flow_style=False, allow_unicode=True),
-        encoding="utf-8",
-    )
+    atomic_write_yaml(target_path, tmpl_data)
 
     # Step 6: 更新调用者的 delegate_targets（如果指定了 caller_node_id）
     # 追加新节点到调用者的委派列表，使调用者可以 dispatch 到新节点
@@ -244,14 +253,11 @@ async def create_agent(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
                     if name not in targets:
                         patched_text = _append_delegate_target_preserving_format(raw_caller_text, name)
                         if patched_text is not None:
-                            caller_path.write_text(patched_text, encoding="utf-8")
+                            atomic_write_text(caller_path, patched_text)
                         else:
                             targets.append(name)
                             caller_data["delegate_targets"] = targets
-                            caller_path.write_text(
-                                yaml.safe_dump(caller_data, default_flow_style=False, allow_unicode=True),
-                                encoding="utf-8",
-                            )
+                            atomic_write_yaml(caller_path, caller_data)
                         caller_updated = True
             except Exception:
                 pass  # 非致命：节点已创建但调用者更新失败
@@ -313,10 +319,6 @@ PLUGIN_META["tools"] = [
                 "persistent": {
                     "type": "boolean",
                     "description": "Whether to persist; default true",
-                },
-                "provider": {
-                    "type": "string",
-                    "description": "Override provider",
                 },
                 "caller_node_id": {
                     "type": "string",

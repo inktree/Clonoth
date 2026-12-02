@@ -10,30 +10,14 @@ import {
   type ApprovalLevel,
   shouldAutoApproveTool,
   type TitleGenerationMode,
+  type ThemePreference,
   useClientPrefsStore,
 } from '../../../store/clientPrefsStore';
 import { useSettingsStore } from '../../../store/settingsStore';
 import type { NodeDef } from '../../../types';
+import { entryNodes } from '../../../utils/entryNodes';
 import { inferToolRisk, riskClassName, riskLabel, type RiskLevel } from '../../../utils/toolRisk';
-
-export function parseNodeList(nodes: NodeDef[]): NodeDef[] {
-  // [2026-06-02] Parse real Supervisor nodes into selectable entry nodes.
-  // Why: the Client page must not show system nodes or delegated child workers as
-  // default conversation entries. How: collect every delegate_targets reference, then
-  // keep only AI nodes whose id is not system.* and is not referenced as a delegate.
-  // Purpose: the first Client setting presents the actual root entry-point choices.
-  const delegated = new Set<string>();
-  for (const n of nodes) {
-    if (n.delegate_targets) {
-      for (const t of n.delegate_targets) delegated.add(t);
-    }
-  }
-  return nodes.filter(n =>
-    n.type === 'ai' &&
-    !n.id.startsWith('system.') &&
-    !delegated.has(n.id)
-  );
-}
+import { PageHeader, PageShell } from './settingsPagePrimitives';
 
 function configuredEntryNodeId(config: Awaited<ReturnType<typeof getConfig>> | null, storedEntryNodeId: string): string {
   // [2026-06-02] Prefer the backend's configured entry node when present.
@@ -144,6 +128,12 @@ const TITLE_OPTIONS: Array<{ value: TitleGenerationMode; label: string; descript
   { value: 'first-message', label: '首条消息', description: '使用首条消息文本，最多保留 50 个字符。' },
 ];
 
+const THEME_OPTIONS: Array<{ value: ThemePreference; label: string }> = [
+  { value: 'light', label: '浅色' },
+  { value: 'dark', label: '暗色' },
+  { value: 'system', label: '跟随系统' },
+];
+
 function toolListFromApi(names: string[]): string[] {
   // [2026-06-01] Why: the backend may return duplicated, empty, or unsorted names
   // as tools are registered from multiple sources. How: trim, de-duplicate, and sort
@@ -232,15 +222,17 @@ export const ClientSettingsPage = () => {
     titleGeneration,
     thinkingDefaultCollapsed,
     toolResultsDefaultCollapsed,
+    theme,
     setApprovalLevel,
     setAutoApproveTool,
     setTitleGeneration,
     setThinkingDefaultCollapsed,
     setToolResultsDefaultCollapsed,
+    setTheme,
   } = useClientPrefsStore();
   const { adminToken, entryNodeId, setEntryNodeId } = useSettingsStore();
   const [allToolNames, setAllToolNames] = useState<string[]>([]);
-  const [entryNodes, setEntryNodes] = useState<NodeDef[]>([]);
+  const [entryNodeOptions, setEntryNodeOptions] = useState<NodeDef[]>([]);
   const [expandedApprovalCategories, setExpandedApprovalCategories] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -251,7 +243,7 @@ export const ClientSettingsPage = () => {
     // unauthenticated users safely fall back to the built-in categorized rows.
     if (!adminToken) {
       setAllToolNames([]);
-      setEntryNodes([]);
+      setEntryNodeOptions([]);
       return;
     }
     let cancelled = false;
@@ -268,8 +260,8 @@ export const ClientSettingsPage = () => {
     ])
       .then(([nodes, config]) => {
         if (cancelled) return;
-        const parsedNodes = parseNodeList(nodes);
-        setEntryNodes(parsedNodes);
+        const parsedNodes = entryNodes(nodes);
+        setEntryNodeOptions(parsedNodes);
         const configured = configuredEntryNodeId(config, entryNodeId);
         // [2026-06-02] Sync the selected entry node after loading the real list.
         // Why: the select should display the backend or store default only when that
@@ -283,7 +275,7 @@ export const ClientSettingsPage = () => {
         }
       })
       .catch(() => {
-        if (!cancelled) setEntryNodes([]);
+        if (!cancelled) setEntryNodeOptions([]);
       });
     return () => {
       cancelled = true;
@@ -321,15 +313,40 @@ export const ClientSettingsPage = () => {
   };
 
   return (
-    <section className="h-full min-h-0 overflow-y-auto p-4 sm:p-6">
-      <div className="mx-auto max-w-3xl space-y-6">
-        <header>
-          <p className="font-mono text-[0.6rem] uppercase tracking-[0.22em] text-[var(--duties-tertiary)]">前端本地</p>
-          <h1 className="mt-2 font-mono text-xl font-semibold tracking-[-0.04em]">客户端设置</h1>
-          <p className="mt-2 max-w-2xl text-sm leading-6 text-[var(--duties-secondary)]">
-            这些偏好只保存在当前浏览器中，不会修改后端策略、共享会话状态或服务器配置。
+    <PageShell>
+        <PageHeader
+          description="这些偏好只保存在当前浏览器中，不会修改后端策略、共享会话状态或服务器配置。"
+          eyebrow="前端本地"
+          title="客户端设置"
+        />
+
+        <section className="border border-[var(--duties-border)] bg-[var(--duties-panel)] p-4">
+          <h2 className="font-mono text-sm font-semibold">外观主题</h2>
+          <p className="mt-1 text-xs leading-5 text-[var(--duties-secondary)]">
+            切换即时生效。跟随系统时会随操作系统的浅 / 暗配色自动变化。
           </p>
-        </header>
+          <div aria-label="外观主题" className="mt-3 grid grid-cols-3 border border-[var(--duties-border)]" role="radiogroup">
+            {THEME_OPTIONS.map((option, index) => {
+              const selected = theme === option.value;
+              return (
+                <button
+                  aria-checked={selected}
+                  className={`px-3 py-2 font-mono text-xs transition-colors ${index > 0 ? 'border-l border-[var(--duties-border)]' : ''} ${
+                    selected
+                      ? 'bg-[var(--duties-text)] font-semibold text-[var(--duties-bg)]'
+                      : 'bg-[var(--duties-bg)] text-[var(--duties-secondary)] hover:bg-[var(--duties-hover)] hover:text-[var(--duties-text)]'
+                  }`}
+                  key={option.value}
+                  onClick={() => setTheme(option.value)}
+                  role="radio"
+                  type="button"
+                >
+                  {option.label}
+                </button>
+              );
+            })}
+          </div>
+        </section>
 
         <section className="border border-[var(--duties-border)] bg-[var(--duties-panel)] p-4">
           <h2 className="font-mono text-sm font-semibold">入口节点</h2>
@@ -342,8 +359,8 @@ export const ClientSettingsPage = () => {
             onChange={(e) => setEntryNodeId(e.target.value)}
             value={entryNodeId}
           >
-            {entryNodes.length === 0 && <option value={entryNodeId}>{entryNodeId || '加载中...'}</option>}
-            {entryNodes.map((n) => (
+            {entryNodeOptions.length === 0 && <option value={entryNodeId}>{entryNodeId || '加载中...'}</option>}
+            {entryNodeOptions.map((n) => (
               <option key={n.id} value={n.id}>{n.name || n.id}{n.description ? ` — ${n.description}` : ''}</option>
             ))}
           </select>
@@ -491,9 +508,8 @@ export const ClientSettingsPage = () => {
                 type="checkbox"
               />
             </label>
-          </div>
-        </section>
       </div>
-    </section>
+      </section>
+    </PageShell>
   );
 };
