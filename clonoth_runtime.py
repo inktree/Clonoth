@@ -2,11 +2,9 @@ from __future__ import annotations
 
 import copy
 import os
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import httpx
 import yaml
 
 
@@ -44,15 +42,47 @@ DEFAULT_RUNTIME_CONFIG: dict[str, Any] = {
             "tail_ratio": 0.25,
             "max_progress_arg_chars": 320,
         },
+        # Read through engine.context_window.meter.context_policy only.
         "compact": {
-            "threshold_chars": 800000,
+            "threshold_tokens": 256000,
             "keep_recent": 6,
         },
+        # Request view hard limit; 0 = compact.threshold_tokens x 1.25.
+        "context": {"request_max_tokens": 0},
+        # Tool schema skeletons + tool_help (engine.context_window.tool_catalog).
+        "tool_catalog": {"mode": "auto", "auto_threshold_chars": 24000},
         "retry": {
             "max_retries": 3,
             "initial_delay_sec": 1.0,
             "max_delay_sec": 30.0,
             "backoff_multiplier": 2.0,
+            # Longest same-channel wait (backoff or retry-after); beyond it the fallback chain takes over.
+            "max_wait_sec": 60.0,
+        },
+        # Daily-quota / billing failures cool the channel (channel id + model) down
+        # for every worker; retry-after wins, bounded by min_sec / max_sec.
+        # Per-attempt limits (engine.inference.call_deadline), 0 = off. Streaming:
+        # no model output yet / output stopped; non-streaming: the whole call.
+        "llm": {
+            "first_output_timeout_sec": 180.0,
+            "stream_stall_timeout_sec": 120.0,
+            "chat_response_timeout_sec": 300.0,
+        },
+        # engine.llm_audit: one JSON record per provider attempt in data/llm_audits/.
+        # mode: off | errors (failed attempts only) | all.
+        "audit": {
+            "mode": "errors",
+            "max_field_chars": 20000,
+            "max_record_kb": 512,
+            "max_total_mb": 200,
+            "max_age_hours": 72,
+            "max_files_per_day": 2000,
+        },
+        "cooldown": {
+            "enabled": True,
+            "default_sec": 900.0,
+            "min_sec": 60.0,
+            "max_sec": 86400.0,
         },
         "model": "",
     },
@@ -262,6 +292,19 @@ def load_text_file(path: Path, default: str = "") -> str:
         return default
 
 
+def example_template_path(path: Path) -> Path:
+    """本地配置 ``foo.ext`` 对应的入库模板 ``foo.example.ext``（同目录）。"""
+    return path.with_name(f"{path.stem}.example{path.suffix}")
+
+
+def local_or_template(path: Path) -> Path | None:
+    """本地文件存在则返回它，否则返回存在的模板；都没有返回 None。"""
+    if path.is_file():
+        return path
+    template = example_template_path(path)
+    return template if template.is_file() else None
+
+
 def resolve_env_ref(text: str) -> str:
     s = str(text or "")
     if s.startswith("$ENV{") and s.endswith("}"):
@@ -269,99 +312,6 @@ def resolve_env_ref(text: str) -> str:
     if s.startswith("${") and s.endswith("}") and len(s) > 3:
         return os.getenv(s[2:-1], "")
     return s
-
-
-# ---------------------------------------------------------------------------
-#  System model slots (compact / summary / memory / vision)
-# ---------------------------------------------------------------------------
-# data/config.yaml:
-#   system_models:
-#     compact: { provider: "openai", model: "...", base_url: "${...}", api_key: "${...}" }
-#     summary: { model: "..." }
-# Per field: config.yaml system_models.<slot> > CLONOTH_<SLOT>_<FIELD> env >
-# caller default. For system nodes the runner applies non-empty fields over the
-# node; an empty provider/base_url/api_key follows the global active channel.
-_SYSTEM_MODEL_ENV_PREFIX = {
-    "compact": "CLONOTH_COMPACT",
-    "summary": "CLONOTH_SUMMARY",
-    "memory": "CLONOTH_MEMORY",
-    "vision": "CLONOTH_VISION",
-}
-SYSTEM_MODEL_SLOT_NAMES = tuple(_SYSTEM_MODEL_ENV_PREFIX)
-
-# System node id -> slot. Only nodes listed here are overlaid by the runner.
-SYSTEM_NODE_MODEL_SLOTS = {
-    "system.compactor": "compact",
-    "system.turn_summarizer": "summary",
-    "system.memory_extractor": "memory",
-}
-
-
-@dataclass(frozen=True)
-class SystemModel:
-    provider: str = ""
-    model: str = ""
-    base_url: str = ""
-    api_key: str = ""
-
-
-def resolve_system_model(
-    workspace_root: Path,
-    slot: str,
-    *,
-    default_model: str = "",
-    default_base_url: str = "",
-    default_api_key: str = "",
-) -> SystemModel:
-    """Resolve provider/model/base_url/api_key for a system slot."""
-    slot = (slot or "").strip().lower()
-    prefix = _SYSTEM_MODEL_ENV_PREFIX.get(slot, "")
-    cfg = load_yaml_dict(workspace_root / "data" / "config.yaml") or {}
-    sm = cfg.get("system_models")
-    block = sm.get(slot) if isinstance(sm, dict) else None
-    if not isinstance(block, dict):
-        block = {}
-
-    def _pick(field: str, env_suffix: str, fallback: str) -> str:
-        v = resolve_env_ref(str(block.get(field) or "").strip())
-        if v:
-            return v
-        if prefix:
-            v = os.getenv(f"{prefix}_{env_suffix}", "").strip()
-            if v:
-                return v
-        return fallback
-
-    return SystemModel(
-        provider=_pick("provider", "PROVIDER", "").lower(),
-        model=_pick("model", "MODEL", default_model),
-        base_url=_pick("base_url", "BASE_URL", default_base_url),
-        api_key=_pick("api_key", "API_KEY", default_api_key),
-    )
-
-
-async def fetch_llm_secret(http: httpx.AsyncClient, supervisor_url: str) -> dict[str, Any]:
-    """从 supervisor 获取全局 LLM provider 配置（api_key/base_url/model）。"""
-    r = await http.get(f"{supervisor_url.rstrip('/')}/v1/config/openai/secret")
-    r.raise_for_status()
-    data = r.json()
-    return data if isinstance(data, dict) else {}
-
-# 旧名别名，兼容外部调用
-fetch_openai_secret = fetch_llm_secret
-
-
-def normalize_llm_secret(data: dict[str, Any]) -> tuple[str, str, str]:
-    """从全局配置 dict 中提取 api_key/base_url/model，支持环境变量引用。"""
-    if not isinstance(data, dict):
-        return "", "", ""
-    api_key = resolve_env_ref(str(data.get("api_key") or "").strip())
-    base_url = resolve_env_ref(str(data.get("base_url") or "").strip())
-    model = resolve_env_ref(str(data.get("model") or "gpt-4o-mini").strip()) or "gpt-4o-mini"
-    return api_key, base_url, model
-
-# 旧名别名，兼容外部调用
-normalize_openai_secret = normalize_llm_secret
 
 
 def load_policy_config(workspace_root: Path) -> dict[str, Any]:

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from io import StringIO
 from threading import RLock
 from types import SimpleNamespace
@@ -57,33 +57,6 @@ def test_gemini_prompt_not_double_counted_and_reasoning_preserved():
         "cached_prompt_tokens": 40,
     }
     assert "reasoning_tokens" not in _parse_usage({"thoughtsTokenCount": "7"})
-
-
-def test_microcompact_runtime_and_store_have_identical_content():
-    old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
-    content = "long tool output\n" * 100
-    messages = [{"role": "assistant", "content": "ok", "_meta": {"timestamp": old}}]
-    stored = []
-    for _ in range(3):
-        messages.append({
-            "role": "tool",
-            "name": "search",
-            "content": content,
-            "_meta": {"usage": {"prompt_tokens": 1000}},
-        })
-        stored.append(SimpleNamespace(
-            role="tool",
-            name="search",
-            content=content,
-            meta={"usage": {"prompt_tokens": 1000}},
-        ))
-    _, count = compact.microcompact_messages(messages, keep_recent=1)
-    _, stored_count = compact.microcompact_store(stored, keep_recent=1)
-    assert count == stored_count == 2
-    assert messages[1]["content"] == stored[0].content
-    assert stored[0].meta["usage"]["_compacted_stale"] is True
-    assert stored[-1].content == content
-    assert compact.estimate_message_tokens({"tool_calls": [{"value": object()}]}) > 0
 
 
 def test_reasoning_survives_formatter_boundary():
@@ -150,18 +123,18 @@ def test_legacy_preempt_consumption_still_clears_everything():
     assert task.preempt_attachments == []
 
 
-def test_openai_extension_keys_survive_mimo_configuration_updates(tmp_path):
+def test_channel_options_survive_mimo_configuration_updates(tmp_path):
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump({
-        "openai": {"model": "test", "reasoning_field": "reasoning_content", "custom": {"enabled": True}},
+        "openai": {"model": "test", "api_key": "k", "reasoning_field": "reasoning_content"},
         "mimo_audio": {"tts_voice": "test-voice"},
     }), encoding="utf-8")
     store = ConfigStore(path=path)
     store.reload()
     store.update_mimo_audio(MimoAudioConfigUpdateIn(tts_model="updated-model"))
     saved = yaml.safe_load(path.read_text(encoding="utf-8"))
-    assert saved["openai"]["reasoning_field"] == "reasoning_content"
-    assert saved["openai"]["custom"] == {"enabled": True}
+    assert "openai" not in saved and saved["channels"][0]["reasoning_field"] == "reasoning_content"
+    assert saved["mimo_audio"]["tts_model"] == "updated-model"
     assert store.get_mimo_audio_secret().tts_voice == "test-voice"
 
 
@@ -171,9 +144,10 @@ def test_switchability_uses_metadata_not_private_node_names(tmp_path):
     (nodes / "blocked.yaml").write_text("id: blocked\nswitchable: false\n", encoding="utf-8")
     (nodes / "mini.yaml").write_text("id: mini\nswitchable: true\n", encoding="utf-8")
     state = SimpleNamespace(workspace_root=tmp_path)
-    assert not SupervisorState._is_switchable_entry_node(state, "system.internal")
-    assert not SupervisorState._is_switchable_entry_node(state, "blocked")
-    assert SupervisorState._is_switchable_entry_node(state, "mini")
+    assert "system node" in SupervisorState.entry_node_error(state, "system.internal")
+    assert "switchable: false" in SupervisorState.entry_node_error(state, "blocked")
+    assert "not found" in SupervisorState.entry_node_error(state, "missing")
+    assert SupervisorState.entry_node_error(state, "mini") == ""
 
 
 def test_bounded_line_reader_skips_long_tail_and_keeps_next_line():
@@ -194,6 +168,7 @@ def test_sdk_external_path_classification(tmp_path):
 def test_health_workspace_and_reset_clear_context_usage(tmp_path):
     from fastapi.testclient import TestClient
     from supervisor.api import create_app
+    from supervisor.auth import get_admin_token
     from supervisor.eventlog import EventLog
     from supervisor.policy import PolicyEngine
 
@@ -214,7 +189,7 @@ def test_health_workspace_and_reset_clear_context_usage(tmp_path):
     with TestClient(app) as client:
         assert client.get("/v1/health").json()["workspace_root"] == ""
         assert client.get("/openapi.json").status_code == 404
-        token = (data / ".admin_token").read_text(encoding="utf-8").strip()
+        token = get_admin_token()
         assert client.get("/v1/health", headers={"Authorization": f"Bearer {token}"}).json()["workspace_root"] == str(tmp_path)
     assert state.policy.evaluate_read_file(path="data/.admin_token").safety_level.value == "deny"
     assert state.policy.evaluate_read_file(path="data/web_auth.json").safety_level.value == "deny"
@@ -225,7 +200,7 @@ def test_health_workspace_and_reset_clear_context_usage(tmp_path):
     active_session_id = state.get_or_create_session(channel="test", conversation_key="test:reset")
 
     async def _call_context_window():
-        token = (data / ".admin_token").read_text(encoding="utf-8").strip()
+        token = get_admin_token()
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://supervisor",
@@ -247,6 +222,7 @@ def test_health_workspace_and_reset_clear_context_usage(tmp_path):
 def test_knowledge_inject_hygiene_static_index_and_progressive_outlines(tmp_path: Path):
     from types import SimpleNamespace
     from engine.builtin.knowledge_inject import (
+        KeywordAliases,
         build_knowledge_messages,
         build_scan_text,
         is_valid_keyword,
@@ -256,15 +232,17 @@ def test_knowledge_inject_hygiene_static_index_and_progressive_outlines(tmp_path
         save_memory,
     )
 
-    assert not is_valid_keyword("20")
-    assert not is_valid_keyword("#9")
-    assert not is_valid_keyword("ip")
-    assert not is_valid_keyword("日志")
-    assert is_valid_keyword("fb")
-    assert is_valid_keyword("4a")
-    assert is_valid_keyword(r"/\bh3\b/i")
-    assert is_valid_keyword("墨树")
-    assert is_valid_keyword("dol-tilemap")
+    aliases = KeywordAliases.parse({"groups": {"example_net": ["io", "example-net"]}})
+    assert not is_valid_keyword("20", aliases)
+    assert not is_valid_keyword("#9", aliases)
+    assert not is_valid_keyword("ip", aliases)
+    assert not is_valid_keyword("日志", aliases)
+    assert is_valid_keyword("io", aliases)  # 别名组里的叫法不受泛词表过滤
+    assert not is_valid_keyword("io", KeywordAliases())
+    assert is_valid_keyword("fx", aliases)
+    assert is_valid_keyword(r"/\bh3\b/i", aliases)
+    assert is_valid_keyword("墨树", aliases)
+    assert is_valid_keyword("dol-tilemap", aliases)
 
     history = [
         {"role": "user", "content": "上一轮用户提问"},
@@ -293,7 +271,7 @@ def test_knowledge_inject_hygiene_static_index_and_progressive_outlines(tmp_path
             "keywords": [],
             "body": "短正文",
         },
-    ])
+    ], aliases)
     memories = normalize_memory_entries([
         {
             "id": "workflow_packaged",
@@ -322,7 +300,7 @@ def test_knowledge_inject_hygiene_static_index_and_progressive_outlines(tmp_path
             "constant": False,
             "enabled": True,
         },
-    ])
+    ], aliases)
 
     skill_static, skill_dynamic, mem_static, mem_dynamic = build_knowledge_messages(
         tmp_path,
@@ -392,7 +370,7 @@ def test_discord_context_identity_and_key_roles():
 
 
 @pytest.mark.parametrize("provider_name", ["openai", "anthropic", "gemini-vertex"])
-def test_dynamic_tail_alignment_uau_uas_prefill_guard_and_prompt_static_isolation(tmp_path, provider_name):
+def test_dynamic_tail_alignment_prefill_guard_and_prompt_static_isolation(tmp_path, provider_name):
     from types import SimpleNamespace
     from engine.inference.llm_call import _build_messages_for_provider
     from engine.inference.message_assembly import assemble_messages_with_injections
@@ -455,7 +433,7 @@ def test_dynamic_tail_alignment_uau_uas_prefill_guard_and_prompt_static_isolatio
     assert view[6]["content"] == "file_body"
     assert str_msgs[4].get("_dynamic") is True
 
-    # Block mode with trailing assistant prefill (UAU / UAS): _dynamic must NOT be moved after assistant prefill
+    # Block mode with trailing assistant prefill (prefill-style presets): _dynamic must NOT be moved after assistant prefill
     block_msgs = [
         {"role": "system", "content": "sys"},
         {"role": "user", "content": "Below is this turn's dynamic context...", "_dynamic": True},
@@ -904,19 +882,6 @@ def test_same_task_preempt_subsegments_preserve_tool_rounds(use_flag):
     assert compact.count_real_task_segments(messages) == 3
     # Multiple inbound user messages alone are not completed turns.
     assert len(compact.split_task_segments([messages[0], messages[2]])[1]) == 1
-
-
-def test_compact_token_estimates_use_completion_and_cjk():
-    assert compact.estimate_message_tokens({"role": "assistant", "content": "中" * 20}) == 10
-    assert compact.estimate_message_tokens({"role": "assistant", "content": "short", "_meta": {
-        "usage": {"completion_tokens": 900},
-    }}) == 900
-    assert compact.estimate_message_tokens({"role": "assistant", "content": "a" * 40, "_meta": {
-        "usage": {"completion_tokens": True},
-    }}) == 20
-    assert compact.estimate_message_tokens({"role": "user", "content": [
-        {"type": "image_url", "image_url": {"url": "image"}},
-    ]}) == 1600
 
 
 def test_dream_hit_cache_prunes_orphans_even_with_empty_topology(tmp_path):

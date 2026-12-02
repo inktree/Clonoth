@@ -13,8 +13,24 @@ engine:
   max_workers: 4               # 并发 task 处理数（默认 4）
 
   compact:
-    threshold_tokens: 256000   # prompt token 数超过此值时触发自动压缩（优先用 LLM 返回的真实值，无则按字符估算）
+    threshold_tokens: 256000   # prompt token 数超过此值时触发自动压缩（优先用 LLM 返回的真实值，无则用 engine/context_window/meter 估算：ASCII ÷3、非 ASCII ×1.5、每图 1600）
     keep_recent: 6             # 压缩时保留最近的消息条数
+
+  # 单次请求上限（engine/context_window/request_view.py，只改发出的请求视图，不改历史与 JSONL）。
+  # 估算按渠道/模型用 provider 返回的 usage 校准（只在进程内存）；超上限时先把旧工具结果
+  # （≥2000 字、最近 2 轮除外）折叠成前 600 字，仍超再省略当前任务之前的完整任务，
+  # 都裁到上限 80% 以下，并在本任务内冻结（之后每次请求逐字节相同）。
+  # 上游报 TOO_LONG 时，该渠道/模型 1 小时内上限收紧为被拒请求的 85%，每任务重试一次。
+  context:
+    request_max_tokens: 0      # 0 = compact.threshold_tokens × 1.25；compact.threshold_tokens 也为 0 时不设上限
+
+  # 工具 schema 骨架化（engine/context_window/tool_catalog.py）。每个任务构建工具列表时决定一次，任务内不变。
+  # 折叠的工具只发骨架：描述留第一句，参数只留名称、类型、required 与 ≤8 项的 enum；仍可直接调用，
+  # 模型用伪工具 tool_help(names) 取完整定义（只在确实折叠时注入）。
+  # 节点 yaml 可写 tool_catalog: off|auto|on 覆盖本项，tool_catalog_expand: [工具名…] 始终完整展开。
+  tool_catalog:
+    mode: auto                 # off = 全部完整；on = 除 expand 外全部骨架；auto = 超阈值才折叠，先 MCP 工具、仍超再折叠其他（大的先）
+    auto_threshold_chars: 24000  # auto 的阈值：真实工具（不含伪工具）定义 JSON 的字符数
 
   # Child Session 隔离：dispatch 子节点使用独立 session，替代 node_contexts snapshot 机制
   child_session:
@@ -32,7 +48,27 @@ engine:
     initial_delay_sec: 1.0     # 首次重试等待秒数
     max_delay_sec: 30.0        # 退避等待上限秒数
     backoff_multiplier: 2.0    # 指数退避倍数
-    # 可重试的 HTTP 状态码：429(限流) 500 502 503 504(服务端错误)
+    max_wait_sec: 60           # 原渠道单次重试最长等待（退避或 retry-after），超过则放弃原渠道、交给 fallback
+    # 哪些失败重试、哪些交给 fallback 由 providers/failure.py 决定（额度/余额类不在原渠道重试）
+
+  llm:                         # 单次请求截止时间（秒，0 = 关闭），超时按 deadline 失败：原渠道重试、再交给 fallback
+    first_output_timeout_sec: 180   # 流式：发出请求后迟迟没有任何模型输出（文本/思考/工具调用；心跳不算）
+    stream_stall_timeout_sec: 120   # 流式：已开始输出后中途停顿
+    chat_response_timeout_sec: 300  # 非流式：整个请求
+
+  audit:                       # 请求级 LLM 审计，每次请求一条 data/llm_audits/YYYYMMDD/<id>.json（已脱敏）
+    mode: errors                # off | errors（只记失败请求）| all
+    max_field_chars: 20000      # 单个字符串字段上限，超出保留头尾并附 sha256
+    max_record_kb: 512          # 单条记录上限，超出从最早的消息开始折叠
+    max_total_mb: 200           # 目录总量上限（data_cleanup 从旧到新删除）
+    max_age_hours: 72           # 保留期（data_cleanup 删除过期记录）
+    max_files_per_day: 2000     # 每天最多记录条数
+
+  cooldown:                    # 日额度/余额耗尽的渠道（渠道 id + 模型）冷却，所有 worker 共享 data/channel_cooldowns.sqlite3
+    enabled: true
+    default_sec: 900           # 上游未给 retry-after 时的冷却时长
+    min_sec: 60
+    max_sec: 86400
 
   approval_poll_interval_sec: 0.5
 

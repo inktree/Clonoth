@@ -16,6 +16,7 @@ from .config import QQ_QUEUE_INTERVAL
 from .config import QQ_QUEUE_REPLY_TIMEOUT
 from .config import QQ_QUEUE_WAIT_FOR_REPLY
 from .config import TRIGGER_PREFIXES
+from clonoth_fs import atomic_write_json
 from clonoth_sdk import TriggerInfo
 from nonebot.adapters.onebot.v11 import Bot
 from nonebot.adapters.onebot.v11 import Event
@@ -110,7 +111,6 @@ async def _save_route_state() -> None:
     async with state._route_state_lock:
         path = Path(ONEBOT_STATE_FILE)
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
             data = {
                 "version": 1,
                 "real_conversation_keys": dict(state.ANON.real_conversation_keys),
@@ -120,9 +120,7 @@ async def _save_route_state() -> None:
                     if isinstance(target, dict)
                 },
             }
-            tmp = path.with_suffix(path.suffix + ".tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(path)
+            atomic_write_json(path, data, indent=2)
         except Exception:
             logger.warning("failed to save OneBot route state: %s", path, exc_info=True)
 
@@ -433,6 +431,7 @@ async def _submit_or_preempt_inbound(
         channel=channel,
         conversation_key=stable_conversation_key,
         text=inbound_text,
+        display_text=state.ANON.anonymize_text((user_text or "").strip()),
         message_id=str(getattr(event, "message_id", "")),
         attachments=attachments or None,
         use_context=True,
@@ -516,7 +515,7 @@ async def _enqueue_or_submit_inbound(item: state.QueuedInbound) -> bool:
             existing.platform_updates["_source_attachments"] = source_attachments_from_merged(
                 existing.attachments
             )
-            existing.user_text = item.user_text
+            existing.user_text = f"{existing.user_text}\n{item.user_text}".strip()
         else:
             state._qq_queue.append(item)
             state._qq_queue_by_key[item.stable_conversation_key] = item

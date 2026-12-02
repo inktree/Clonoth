@@ -21,6 +21,7 @@ from typing import Any, TYPE_CHECKING
 
 import yaml
 
+from clonoth_fs import atomic_write_yaml
 from engine.context_store import cleanup_old_contexts
 from toolbox._common import safe_subprocess_env
 
@@ -54,10 +55,7 @@ def load_schedules(workspace_root: Path) -> list[dict[str, Any]]:
 
 
 def save_schedules(workspace_root: Path, schedules: list[dict[str, Any]]) -> None:
-    p = _schedules_path(workspace_root)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    text = yaml.safe_dump({"schedules": schedules}, sort_keys=False, allow_unicode=True)
-    p.write_text(text, encoding="utf-8")
+    atomic_write_yaml(_schedules_path(workspace_root), {"schedules": schedules})
 
 
 # ---------------------------------------------------------------------------
@@ -227,6 +225,12 @@ class SchedulerThread:
 
     def _inject_inbound(self, sid: str, text: str, conv_key: str, entry_node_id: str = "", attachments: list | None = None) -> None:
         """共用的 inbound 注入逻辑。"""
+        if entry_node_id:
+            entry_error = self._state.entry_node_error(entry_node_id)
+            if entry_error:
+                # 与 /v1/inbound 同一条规则：配置的入口不合规就不注入，不改用默认入口。
+                log.error(f"[scheduler] rejected {sid}: {entry_error}")
+                return
         msg_id = f"scheduler:{sid}:{uuid.uuid4()}"
         if ":" in conv_key:
             channel = conv_key.split(":", 1)[0]
