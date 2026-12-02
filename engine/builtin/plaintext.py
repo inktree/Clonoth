@@ -48,11 +48,18 @@ class PlaintextRetryHandler:
         if not text:
             return None
 
-        from .preempt import is_preempt_deferred_for_output_reject, is_user_entry_task
+        from .preempt import (
+            is_preempt_deferred_for_output_reject,
+            is_user_entry_task,
+            yield_reply_to_pending_message,
+        )
 
         if ls.node.output_mode == "hybrid" and (
             is_user_entry_task(ls) or is_preempt_deferred_for_output_reject(ls)
         ):
+            # The draft is not kept: the next step injects the waiting input and answers everything.
+            if await yield_reply_to_pending_message(ls):
+                return hook_result(modified=True)
             return hook_result(action=_build_implicit_finish(ctx, ls, resp, text))
 
         if ls.preempt_after_step:
@@ -101,6 +108,8 @@ def _build_implicit_finish(ctx: Any, ls: Any, resp: Any, text: str) -> TaskActio
     reasoning_text = getattr(resp, "reasoning", None) or ""
     implicit_meta = MessageMeta(
         provider=provider_name,
+        channel=(ls.rctx.response_info or {}).get("channel") or getattr(ls.provider, "channel_id", "") or "",
+        model=(ls.rctx.response_info or {}).get("model") or getattr(ls.provider, "model", "") or "",
         tool_mode=getattr(ls.node, "tool_mode", "fake-native"),
         message_type="assistant",
         timestamp=datetime.now(timezone.utc).isoformat(),

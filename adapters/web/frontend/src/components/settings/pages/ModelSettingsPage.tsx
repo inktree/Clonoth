@@ -1,577 +1,326 @@
-// [2026-06-03] Model & Provider settings — dynamic multi-provider editor.
-import { useEffect, useState } from 'react';
+// Model settings laid out by job: main model, vision, the chat fallback chain,
+// compaction / summary / memory, the two image tools (each with its own fallback
+// chain), then other channels picked by nodes and draw presets. Each job owns one
+// channel with its own format, address, key and model.
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import {
-  type FallbackEntryUpdate,
-  type ProviderConfigPublic,
-  type ProvidersResponse,
-  deleteProvider,
-  getProviders,
+  type ChannelPublic,
+  type ChannelsResponse,
+  deleteChannel,
+  getChannels,
   reloadConfig,
-  setActiveProvider,
-  setModelVision,
-  updateFallbacks,
-  upsertProvider,
 } from '../../../api/supervisorClient';
 import { useSettingsStore } from '../../../store/settingsStore';
 import { errorText, notify } from '../../../store/toastStore';
 import { Button } from '../../common';
-import { SystemModelCard } from './SystemModelCard';
+import { FallbackChain } from './FallbackChain';
+import { inputCls, RoleChannelCard } from './RoleChannelCard';
 
-interface ProviderEditState {
-  base_url: string;
-  model: string;
-  api_key: string;
-}
+const CONFIG_RELOADED = 'clonoth:config-reloaded';
 
-interface FallbackRow extends FallbackEntryUpdate {
-  key: number;
-  vision: boolean;
-  api_key_present: boolean;
-  api_key_redacted: string;
-}
-
-const emptyEdit = (): ProviderEditState => ({ base_url: '', model: '', api_key: '' });
-
-const inputCls =
-  'w-full border border-[var(--duties-border)] bg-transparent px-3 py-2 font-mono text-sm text-[var(--duties-text)] outline-none focus:border-[var(--duties-text)]';
-
-let rowSeq = 0;
-
-const rowsFrom = (resp: ProvidersResponse): FallbackRow[] =>
-  resp.fallbacks.map((fb, i) => ({
-    key: ++rowSeq,
-    provider: fb.provider,
-    model: fb.model,
-    base_url: fb.base_url,
-    api_key: '',
-    clear_api_key: false,
-    source_index: i,
-    vision: fb.vision,
-    api_key_present: fb.api_key_present,
-    api_key_redacted: fb.api_key_redacted,
-  }));
-
-const modelVision = (resp: ProvidersResponse | null, model: string): boolean => {
-  const flag = resp?.model_capabilities?.[model.trim()]?.vision;
-  return flag === undefined ? true : Boolean(flag);
-};
-
-const SYSTEM_SLOTS = [
-  {
-    slot: 'compact',
-    title: '上下文压缩模型',
-    description: '会话超过压缩阈值时生成摘要。建议用便宜、上下文长的模型。',
-    modelPlaceholder: '留空使用所选渠道的默认模型',
-    envHint: '',
-    pickChannel: true,
-  },
-  {
-    slot: 'summary',
-    title: '轮次摘要模型',
-    description: '为每轮任务生成简短执行摘要。',
-    modelPlaceholder: '留空使用所选渠道的默认模型',
-    envHint: '',
-    pickChannel: true,
-  },
-  {
-    slot: 'memory',
-    title: '记忆提取模型',
-    description: '从对话中提取值得长期保存的信息（做梦整理时使用）。',
-    modelPlaceholder: '留空使用所选渠道的默认模型',
-    envHint: '',
-    pickChannel: true,
-  },
-  {
-    slot: 'vision',
-    title: '识图模型',
-    description:
-      'read_media 工具和“不可识图模型收到图片时的自动转写”使用，走 Gemini 原生接口（generateContent）。',
-    modelPlaceholder: '留空默认 gemini-3.8-flash',
-    envHint: ' CLONOTH_VISION_* / GEMINI_* / OPENAI_* 环境变量',
-    pickChannel: false,
-  },
-];
-
-export const ModelSettingsPage = () => {
-  const { adminToken, isAuthenticated } = useSettingsStore();
-
-  const [data, setData] = useState<ProvidersResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-
-  // per-provider edit states, keyed by provider name
-  const [edits, setEdits] = useState<Record<string, ProviderEditState>>({});
-  const [savingKey, setSavingKey] = useState<string | null>(null);
-
-  // new provider: select from registered list
-  const [newName, setNewName] = useState('');
-  const [addingNew, setAddingNew] = useState(false);
-
-  // fallback chain editor
-  const [fbRows, setFbRows] = useState<FallbackRow[]>([]);
-  const [fbDirty, setFbDirty] = useState(false);
-  const [fbSaving, setFbSaving] = useState(false);
-
-  const applyResponse = (resp: ProvidersResponse) => {
-    setData(resp);
-    const e: Record<string, ProviderEditState> = {};
-    for (const [name, cfg] of Object.entries(resp.providers)) {
-      e[name] = { base_url: cfg.base_url, model: cfg.model, api_key: '' };
-    }
-    setEdits(e);
-    setFbRows(rowsFrom(resp));
-    setFbDirty(false);
-  };
-
-  const load = async () => {
-    if (!adminToken || !isAuthenticated) return;
-    setLoading(true);
-    try {
-      applyResponse(await getProviders(adminToken));
-    } catch (err) {
-      notify.error(errorText(err, '加载失败'));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    void load();
-  }, [adminToken, isAuthenticated]);
-
-  const handleSave = async (name: string) => {
-    if (!adminToken) return;
-    const edit = edits[name];
-    if (!edit) return;
-    setSavingKey(name);
-    try {
-      const params: Record<string, string> = {};
-      if (edit.base_url) params.base_url = edit.base_url;
-      if (edit.model) params.model = edit.model;
-      if (edit.api_key) params.api_key = edit.api_key;
-      const resp = await upsertProvider(adminToken, name, params);
-      applyResponse(resp);
-      notify.success(`${name} 已保存`);
-    } catch (err) {
-      notify.error(errorText(err, '保存失败'));
-    } finally {
-      setSavingKey(null);
-    }
-  };
-
-  const handleSetActive = async (name: string) => {
-    if (!adminToken) return;
-    try {
-      const resp = await setActiveProvider(adminToken, name);
-      applyResponse(resp);
-      notify.success(`已切换到 ${name}`);
-    } catch (err) {
-      notify.error(errorText(err, '切换失败'));
-    }
-  };
-
-  const handleDelete = async (name: string) => {
-    if (!adminToken) return;
-    if (!window.confirm(`确定要删除渠道 "${name}"？`)) return;
-    try {
-      const resp = await deleteProvider(adminToken, name);
-      applyResponse(resp);
-      notify.success(`${name} 已删除`);
-    } catch (err) {
-      notify.error(errorText(err, '删除失败'));
-    }
-  };
-
-  const handleAddProvider = async () => {
-    if (!adminToken || !newName) return;
-    const name = newName;
-    setAddingNew(true);
-    try {
-      const resp = await upsertProvider(adminToken, name, {});
-      applyResponse(resp);
-      setNewName('');
-      notify.success(`渠道 ${name} 已添加`);
-    } catch (err) {
-      notify.error(errorText(err, '添加失败'));
-    } finally {
-      setAddingNew(false);
-    }
-  };
-
-  const handleReload = async () => {
-    if (!adminToken) return;
+/** Header button: re-read data/config.yaml and refresh the page. */
+export const ModelHeaderActions = () => {
+  const adminToken = useSettingsStore(s => s.adminToken);
+  const [busy, setBusy] = useState(false);
+  if (!adminToken) return null;
+  const reload = async () => {
+    setBusy(true);
     try {
       await reloadConfig(adminToken);
-      await load();
+      window.dispatchEvent(new Event(CONFIG_RELOADED));
       notify.success('配置已重载');
     } catch (err) {
       notify.error(errorText(err, '重载失败'));
+    } finally {
+      setBusy(false);
     }
   };
+  return <Button className="h-8 flex-shrink-0" disabled={busy} onClick={reload}>{busy ? '重载中...' : '重载配置'}</Button>;
+};
 
-  const updateEdit = (name: string, field: keyof ProviderEditState, value: string) => {
-    setEdits(prev => ({ ...prev, [name]: { ...prev[name], [field]: value } }));
-  };
+interface RoleInfo {
+  title: string;
+  description: string;
+  toggle?: 'follow' | 'enable';
+  defaultType?: string;
+}
 
-  const handleToggleVision = async (model: string, vision: boolean) => {
-    if (!adminToken || !model.trim()) return;
-    try {
-      applyResponse(await setModelVision(adminToken, model.trim(), vision));
-      notify.success(`${model} 已标记为${vision ? '可识图' : '不可识图'}`);
-    } catch (err) {
-      notify.error(errorText(err, '保存失败'));
-    }
-  };
+const ROLES: Record<string, RoleInfo> = {
+  main: { title: '主模型', description: '对话默认使用；节点没有单独指定渠道时都用它。' },
+  vision: {
+    title: '识图模型', toggle: 'follow',
+    description: 'read_media 识图工具，以及不能看图的模型收到图片时的自动转写。Gemini 格式可识别图片和视频，OpenAI 格式只识别图片。关闭“单独设置”则用主模型。',
+  },
+  compact: { title: '上下文压缩模型', toggle: 'follow', description: '会话超过压缩阈值时把旧消息压成摘要。关闭“单独设置”则用主模型。' },
+  summary: { title: '轮次摘要模型', toggle: 'follow', description: '每轮任务结束后生成简短执行摘要。关闭“单独设置”则用主模型。' },
+  memory: { title: '记忆提取模型', toggle: 'follow', description: '从对话里提取值得长期保存的信息。关闭“单独设置”则用主模型。' },
+  image: {
+    title: 'Gemini 生图模型', toggle: 'enable', defaultType: 'gemini',
+    description: 'gemini_image 生图工具（二次元 / 插画 / 按宽高比）。需要 Gemini 格式。关闭后该工具不可用，备用链路也不再使用。',
+  },
+  image_gpt: {
+    title: 'GPT 生图模型', toggle: 'enable', defaultType: 'openai',
+    description: 'gpt_image_2 生图工具（OpenAI 图片接口，如 gpt-image-2）。关闭后该工具不可用，备用链路也不再使用。',
+  },
+};
 
-  const updateRow = (key: number, patch: Partial<FallbackRow>) => {
-    setFbRows(rows => rows.map(r => (r.key === key ? { ...r, ...patch } : r)));
-    setFbDirty(true);
-  };
+const SECTIONS: { key: string; label: string; group: number }[] = [
+  { key: 'main', label: '主模型', group: 0 },
+  { key: 'vision', label: '识图模型', group: 0 },
+  { key: 'fallback', label: '备用链路', group: 0 },
+  { key: 'compact', label: '上下文压缩', group: 1 },
+  { key: 'summary', label: '轮次摘要', group: 1 },
+  { key: 'memory', label: '记忆提取', group: 1 },
+  { key: 'image', label: 'Gemini 生图', group: 2 },
+  { key: 'image_gpt', label: 'GPT 生图', group: 2 },
+  { key: 'other', label: '其他渠道', group: 3 },
+];
 
-  const moveRow = (index: number, delta: number) => {
-    setFbRows(rows => {
-      const target = index + delta;
-      if (target < 0 || target >= rows.length) return rows;
-      const next = [...rows];
-      [next[index], next[target]] = [next[target], next[index]];
-      return next;
-    });
-    setFbDirty(true);
-  };
+const secId = (key: string) => `model-sec-${key}`;
 
-  const addRow = () => {
-    const provider = data?.active_provider || data?.registered?.[0] || 'openai';
-    setFbRows(rows => [
-      ...rows,
-      {
-        key: ++rowSeq,
-        provider,
-        model: '',
-        base_url: '',
-        api_key: '',
-        clear_api_key: false,
-        source_index: null,
-        vision: true,
-        api_key_present: false,
-        api_key_redacted: '',
-      },
-    ]);
-    setFbDirty(true);
-  };
+const SectionTitle = ({ title, hint }: { title: string; hint?: string }) => (
+  <div className="mb-2">
+    <h3 className="font-mono text-sm font-semibold tracking-[-0.02em]">{title}</h3>
+    {hint && <p className="mt-0.5 text-xs text-[var(--duties-secondary)]">{hint}</p>}
+  </div>
+);
 
-  const removeRow = (key: number) => {
-    setFbRows(rows => rows.filter(r => r.key !== key));
-    setFbDirty(true);
-  };
+export const ModelSettingsPage = () => {
+  const adminToken = useSettingsStore(s => s.adminToken);
+  const setChannelConfig = useSettingsStore(s => s.setChannelConfig);
+  const [data, setData] = useState<ChannelsResponse | null>(null);
+  const [loadError, setLoadError] = useState('');
+  const [pendingOther, setPendingOther] = useState('');
+  const [newOtherId, setNewOtherId] = useState('');
+  const [current, setCurrent] = useState('main');
+  const scrollRef = useRef<HTMLElement>(null);
 
-  const handleSaveFallbacks = async () => {
+  const apply = useCallback((resp: ChannelsResponse) => {
+    setData(resp);
+    setChannelConfig(resp.channels.map(c => ({ id: c.id, name: c.name, type: c.type, model: c.model })));
+  }, [setChannelConfig]);
+
+  const load = useCallback(async () => {
     if (!adminToken) return;
-    if (fbRows.some(r => !r.provider.trim() || !r.model.trim())) {
-      notify.error('每个备用模型都需要填写渠道类型和模型名');
+    try {
+      apply(await getChannels(adminToken));
+      setLoadError('');
+    } catch (err) {
+      setLoadError(errorText(err, '加载失败'));
+    }
+  }, [adminToken, apply]);
+
+  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    const onReload = () => { void load(); };
+    window.addEventListener(CONFIG_RELOADED, onReload);
+    return () => window.removeEventListener(CONFIG_RELOADED, onReload);
+  }, [load]);
+
+  const onScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 4) {
+      setCurrent(SECTIONS[SECTIONS.length - 1].key);
       return;
     }
-    setFbSaving(true);
+    const top = el.getBoundingClientRect().top;
+    let cur = SECTIONS[0].key;
+    for (const s of SECTIONS) {
+      const sec = document.getElementById(secId(s.key));
+      if (sec && sec.getBoundingClientRect().top - top <= 96) cur = s.key;
+    }
+    setCurrent(cur);
+  };
+
+  const jump = (key: string) => {
+    document.getElementById(secId(key))?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    setCurrent(key);
+  };
+
+  if (!adminToken) {
+    return <section className="p-6 text-sm text-[var(--duties-secondary)]">请先登录管理员令牌。</section>;
+  }
+  if (!data) {
+    return <section className="p-6 text-sm text-[var(--duties-secondary)]">{loadError || '加载中...'}</section>;
+  }
+
+  const token = adminToken;
+  const byId: Record<string, ChannelPublic> = Object.fromEntries(data.channels.map(c => [c.id, c]));
+  const main = byId.main;
+  const registered = data.registered || [];
+  const others = data.channels.filter(c => c.role === 'other');
+
+  const run = async (fn: () => Promise<ChannelsResponse>) => {
     try {
-      let resp = await updateFallbacks(
-        adminToken,
-        fbRows.map(r => ({
-          provider: r.provider,
-          model: r.model,
-          base_url: r.base_url,
-          api_key: r.api_key,
-          clear_api_key: r.clear_api_key,
-          source_index: r.source_index,
-        })),
-      );
-      // Vision is a property of the model name (model_capabilities), shared with provider cards.
-      const seen = new Set<string>();
-      for (const r of fbRows) {
-        const model = r.model.trim();
-        if (seen.has(model)) continue;
-        seen.add(model);
-        if (modelVision(resp, model) !== r.vision) {
-          resp = await setModelVision(adminToken, model, r.vision);
-        }
-      }
-      applyResponse(resp);
-      notify.success('备用模型链已保存');
+      apply(await fn());
     } catch (err) {
-      notify.error(errorText(err, '保存失败'));
-    } finally {
-      setFbSaving(false);
+      notify.error(errorText(err, '操作失败'));
     }
   };
 
-  const providerNames = data ? Object.keys(data.providers) : [];
+  const removeChannel = (c: ChannelPublic) => {
+    if (!window.confirm(`删除「${c.name}」（${c.id}）？`)) return;
+    void run(() => deleteChannel(token, c.id));
+  };
+
+  const addOther = () => {
+    const id = newOtherId.trim();
+    if (!/^[A-Za-z0-9_.-]+$/.test(id)) { notify.error('渠道 id 只能用字母、数字、_ . -'); return; }
+    if (byId[id] || ROLES[id] || /(^|-)fallback-\d+$/.test(id)) { notify.error('这个 id 已被占用或属于固定角色'); return; }
+    setPendingOther(id);
+    setNewOtherId('');
+  };
+
+  const role = (key: string) => {
+    const info = ROLES[key];
+    return (
+      <section className="scroll-mt-4" id={secId(key)} key={key}>
+        <RoleChannelCard
+          channel={byId[key]}
+          defaultType={info.defaultType}
+          description={info.description}
+          id={key}
+          main={main}
+          onChanged={apply}
+          registered={registered}
+          showVision={key === 'main'}
+          testable={key !== 'image_gpt'}
+          title={info.title}
+          toggle={info.toggle}
+          token={token}
+        />
+      </section>
+    );
+  };
+
+  const imageChain = (key: 'image' | 'image_gpt') => {
+    const primary = byId[key];
+    return (
+      <FallbackChain
+        data={data}
+        defaultType={ROLES[key].defaultType}
+        hint={`${ROLES[key].title}失败时按顺序逐条尝试（只收 ${key === 'image' ? 'Gemini' : 'OpenAI'} 格式的渠道），同一次生图共用约 5 分钟。`}
+        inactive={primary?.enabled ? undefined : '上面的生图渠道未启用，整个生图方式不可用，备用链路不会被使用。'}
+        onChanged={apply}
+        role={key}
+        title={`${ROLES[key].title}备用链路`}
+        token={token}
+      />
+    );
+  };
+
+  const divider = <hr className="border-[var(--duties-border)]" />;
 
   return (
-    <section className="mx-auto flex h-full max-w-4xl flex-col gap-5 overflow-y-auto p-4 sm:p-6">
-      <div>
-        <p className="font-mono text-[0.6rem] uppercase tracking-[0.22em] text-[var(--duties-tertiary)]">设置</p>
-        <h2 className="mt-1 font-mono text-xl font-semibold tracking-[-0.04em]">模型与渠道</h2>
-        <p className="mt-2 max-w-2xl text-sm text-[var(--duties-secondary)]">
-          管理 LLM Provider 渠道配置。当前活跃渠道会被标记。
-        </p>
-      </div>
+    <div className="flex h-full min-h-0">
+      <nav className="hidden w-40 flex-shrink-0 overflow-y-auto border-r border-[var(--duties-border)] py-4 md:block">
+        {SECTIONS.map((s, i) => (
+          <div key={s.key}>
+            {i > 0 && SECTIONS[i - 1].group !== s.group && <div className="mx-3 my-2 border-t border-[var(--duties-border)]" />}
+            <button
+              className={`block w-full border-l-2 px-3 py-1.5 text-left font-mono text-xs transition-colors ${current === s.key
+                ? 'border-[var(--duties-text)] text-[var(--duties-text)]'
+                : 'border-transparent text-[var(--duties-tertiary)] hover:text-[var(--duties-text)]'}`}
+              onClick={() => jump(s.key)}
+              type="button"
+            >
+              {s.label}
+            </button>
+          </div>
+        ))}
+      </nav>
 
-      {!isAuthenticated ? (
-        <div className="border border-[var(--duties-border)] p-4 text-sm text-[var(--duties-secondary)]">
-          修改模型设置前需要完成管理员令牌认证。
-        </div>
-      ) : loading && !data ? (
-        <div className="p-4 text-sm text-[var(--duties-secondary)]">加载中...</div>
-      ) : (
-        <>
-          {/* Provider cards */}
-          {providerNames.map(name => {
-            const cfg = data!.providers[name];
-            const edit = edits[name] || emptyEdit();
-            const isActive = data!.active_provider === name;
-            const isSaving = savingKey === name;
-
-            return (
-              <div
-                key={name}
-                className={`border bg-[var(--duties-panel)] p-4 ${
-                  isActive
-                    ? 'border-[var(--duties-text)]'
-                    : 'border-[var(--duties-border)]'
-                }`}
+      <section className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4 sm:p-6" onScroll={onScroll} ref={scrollRef}>
+        <div className="mx-auto max-w-3xl space-y-5">
+          <div className="flex flex-wrap gap-1 md:hidden">
+            {SECTIONS.map(s => (
+              <button
+                className="border border-[var(--duties-border)] px-2 py-1 font-mono text-[0.65rem] text-[var(--duties-secondary)]"
+                key={s.key}
+                onClick={() => jump(s.key)}
+                type="button"
               >
-                <div className="mb-3 flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <p className="font-mono text-sm font-semibold text-[var(--duties-text)]">{name}</p>
-                    {isActive && (
-                      <span className="rounded bg-[var(--duties-text)] px-1.5 py-0.5 text-[0.6rem] font-bold text-[var(--duties-bg)]">
-                        ACTIVE
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {!isActive && (
-                      <button
-                        className="text-xs text-[var(--duties-secondary)] underline hover:text-[var(--duties-text)]"
-                        onClick={() => handleSetActive(name)}
-                      >
-                        设为活跃
-                      </button>
-                    )}
-                    {!isActive && (
-                      <button
-                        className="text-xs text-red-400 underline hover:text-red-300"
-                        onClick={() => handleDelete(name)}
-                      >
-                        删除
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                <label className="mb-1 block text-xs text-[var(--duties-secondary)]">模型</label>
-                <input
-                  className="mb-3 w-full border border-[var(--duties-border)] bg-transparent px-3 py-2 font-mono text-sm text-[var(--duties-text)] outline-none focus:border-[var(--duties-text)]"
-                  onChange={e => updateEdit(name, 'model', e.target.value)}
-                  value={edit.model}
-                />
-                <label className="mb-1 block text-xs text-[var(--duties-secondary)]">基础 URL</label>
-                <input
-                  className="mb-3 w-full border border-[var(--duties-border)] bg-transparent px-3 py-2 font-mono text-sm text-[var(--duties-text)] outline-none focus:border-[var(--duties-text)]"
-                  onChange={e => updateEdit(name, 'base_url', e.target.value)}
-                  value={edit.base_url}
-                />
-                <label className="mb-1 block text-xs text-[var(--duties-secondary)]">
-                  API 密钥 {cfg?.api_key_present ? `（已设置: ${cfg.api_key_redacted}）` : '（未设置）'}
-                </label>
-                <input
-                  className="mb-3 w-full border border-[var(--duties-border)] bg-transparent px-3 py-2 font-mono text-sm text-[var(--duties-text)] outline-none focus:border-[var(--duties-text)]"
-                  onChange={e => updateEdit(name, 'api_key', e.target.value)}
-                  placeholder="留空以保留当前值"
-                  type="password"
-                  value={edit.api_key}
-                />
-                <label className="mb-3 flex items-center gap-2 text-xs text-[var(--duties-secondary)]">
-                  <input
-                    checked={cfg?.vision ?? true}
-                    disabled={!cfg?.model}
-                    onChange={e => handleToggleVision(cfg.model, e.target.checked)}
-                    type="checkbox"
-                  />
-                  可识图（vision）
-                  <span className="text-[var(--duties-tertiary)]">
-                    {cfg?.vision ?? true ? '图片直接发给该模型' : '图片先交给识图模型转写成文字'}
-                  </span>
-                </label>
-                <Button disabled={isSaving} onClick={() => handleSave(name)} variant="primary">
-                  {isSaving ? '保存中...' : '保存'}
-                </Button>
-              </div>
-            );
-          })}
-
-          {/* Add new provider from registered list */}
-          {(() => {
-            const available = (data?.registered || []).filter(r => !providerNames.includes(r));
-            if (available.length === 0) return null;
-            return (
-              <div className="border border-dashed border-[var(--duties-border)] bg-[var(--duties-panel)] p-4">
-                <p className="mb-3 font-mono text-[0.6rem] uppercase tracking-[0.2em] text-[var(--duties-tertiary)]">添加渠道</p>
-                <div className="flex items-center gap-3">
-                  <select
-                    className="flex-1 border border-[var(--duties-border)] bg-transparent px-3 py-2 font-mono text-sm text-[var(--duties-text)] outline-none focus:border-[var(--duties-text)]"
-                    onChange={e => setNewName(e.target.value)}
-                    value={newName}
-                  >
-                    <option value="">选择渠道类型...</option>
-                    {available.map(name => (
-                      <option key={name} value={name}>{name}</option>
-                    ))}
-                  </select>
-                  <Button disabled={addingNew || !newName} onClick={handleAddProvider} variant="primary">
-                    {addingNew ? '添加中...' : '添加'}
-                  </Button>
-                </div>
-              </div>
-            );
-          })()}
-
-          {/* System model slots (system_models.<slot>) */}
-          {adminToken && data && (
-            <>
-              {SYSTEM_SLOTS.map(s => (
-                <SystemModelCard
-                  key={s.slot}
-                  activeProvider={data.active_provider}
-                  adminToken={adminToken}
-                  description={s.description}
-                  envHint={s.envHint}
-                  modelPlaceholder={s.modelPlaceholder}
-                  providers={s.pickChannel ? Object.keys(data.providers) : undefined}
-                  slot={s.slot}
-                  title={s.title}
-                />
-              ))}
-            </>
-          )}
-
-          {/* Fallback chain editor */}
-          <div className="border border-[var(--duties-border)] bg-[var(--duties-panel)] p-4">
-            <p className="mb-1 font-mono text-[0.6rem] uppercase tracking-[0.2em] text-[var(--duties-tertiary)]">备用模型链</p>
-            <p className="mb-3 text-xs text-[var(--duties-secondary)]">
-              主模型请求失败时按顺序尝试。基础 URL 和密钥留空时使用对应渠道的配置；是否可识图按备用模型自己的设置。
-            </p>
-            {fbRows.length === 0 && (
-              <p className="mb-3 text-xs text-[var(--duties-tertiary)]">未配置备用模型。</p>
-            )}
-            {fbRows.map((row, i) => (
-              <div key={row.key} className="mb-3 border border-[var(--duties-border)] p-3">
-                <div className="mb-2 flex items-center justify-between">
-                  <p className="font-mono text-xs font-semibold text-[var(--duties-text)]">#{i + 1}</p>
-                  <div className="flex items-center gap-3 text-xs">
-                    <button
-                      className="text-[var(--duties-secondary)] underline hover:text-[var(--duties-text)] disabled:opacity-40"
-                      disabled={i === 0}
-                      onClick={() => moveRow(i, -1)}
-                    >
-                      上移
-                    </button>
-                    <button
-                      className="text-[var(--duties-secondary)] underline hover:text-[var(--duties-text)] disabled:opacity-40"
-                      disabled={i === fbRows.length - 1}
-                      onClick={() => moveRow(i, 1)}
-                    >
-                      下移
-                    </button>
-                    <button className="text-red-400 underline hover:text-red-300" onClick={() => removeRow(row.key)}>
-                      删除
-                    </button>
-                  </div>
-                </div>
-                <div className="grid gap-2 sm:grid-cols-2">
-                  <div>
-                    <label className="mb-1 block text-xs text-[var(--duties-secondary)]">渠道类型</label>
-                    <select
-                      className={inputCls}
-                      onChange={e => updateRow(row.key, { provider: e.target.value })}
-                      value={row.provider}
-                    >
-                      {Array.from(new Set([row.provider, ...(data?.registered || [])]))
-                        .filter(Boolean)
-                        .map(name => (
-                          <option key={name} value={name}>{name}</option>
-                        ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs text-[var(--duties-secondary)]">模型</label>
-                    <input
-                      className={inputCls}
-                      onChange={e =>
-                        updateRow(row.key, { model: e.target.value, vision: modelVision(data, e.target.value) })
-                      }
-                      value={row.model}
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs text-[var(--duties-secondary)]">基础 URL</label>
-                    <input
-                      className={inputCls}
-                      onChange={e => updateRow(row.key, { base_url: e.target.value })}
-                      placeholder="留空使用渠道配置"
-                      value={row.base_url}
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-xs text-[var(--duties-secondary)]">
-                      API 密钥 {row.api_key_present && !row.clear_api_key ? `（已设置: ${row.api_key_redacted}）` : ''}
-                    </label>
-                    <input
-                      className={inputCls}
-                      onChange={e => updateRow(row.key, { api_key: e.target.value })}
-                      placeholder={row.api_key_present ? '留空以保留当前值' : '留空使用渠道配置'}
-                      type="password"
-                      value={row.api_key}
-                    />
-                  </div>
-                </div>
-                <div className="mt-2 flex flex-wrap items-center gap-4 text-xs text-[var(--duties-secondary)]">
-                  <label className="flex items-center gap-2">
-                    <input
-                      checked={row.vision}
-                      disabled={!row.model.trim()}
-                      onChange={e => updateRow(row.key, { vision: e.target.checked })}
-                      type="checkbox"
-                    />
-                    可识图（vision）
-                  </label>
-                  {row.api_key_present && (
-                    <label className="flex items-center gap-2">
-                      <input
-                        checked={Boolean(row.clear_api_key)}
-                        onChange={e => updateRow(row.key, { clear_api_key: e.target.checked, api_key: '' })}
-                        type="checkbox"
-                      />
-                      清除已保存的密钥
-                    </label>
-                  )}
-                </div>
-              </div>
+                {s.label}
+              </button>
             ))}
-            <div className="flex items-center gap-3">
-              <Button onClick={addRow}>添加备用模型</Button>
-              <Button disabled={fbSaving || !fbDirty} onClick={handleSaveFallbacks} variant="primary">
-                {fbSaving ? '保存中...' : '保存备用链'}
-              </Button>
-              {fbDirty && <span className="text-xs text-[var(--duties-tertiary)]">有未保存的修改</span>}
-            </div>
           </div>
 
-          {/* Reload */}
-          <div className="flex items-center gap-3">
-            <Button onClick={handleReload}>🔄 重载配置</Button>
-            <p className="text-xs text-[var(--duties-secondary)]">重新读取 config.yaml，不中断服务</p>
-          </div>
-        </>
-      )}
-    </section>
+          {role('main')}
+          {role('vision')}
+
+          <section className="scroll-mt-4" id={secId('fallback')}>
+            <FallbackChain
+              data={data}
+              hint="主模型及所有节点的模型请求失败时按顺序逐条尝试。每条链路有自己的格式、地址、密钥和模型。"
+              onChanged={apply}
+              role="main"
+              showVision
+              title="备用链路"
+              token={token}
+            />
+          </section>
+
+          {divider}
+          {role('compact')}
+          {role('summary')}
+          {role('memory')}
+
+          {divider}
+          {role('image')}
+          {imageChain('image')}
+          {role('image_gpt')}
+          {imageChain('image_gpt')}
+
+          {divider}
+          <section className="scroll-mt-4 space-y-3" id={secId('other')}>
+            <SectionTitle hint="给节点模型、绘图面板的场景 Agent 预设选用的渠道（例如「绘图分析」）。" title="其他渠道" />
+            {others.map(c => (
+              <RoleChannelCard
+                actions={<Button className="h-8" onClick={() => removeChannel(c)}>删除</Button>}
+                channel={c}
+                description="可在节点设置、绘图面板里选用。"
+                id={c.id}
+                key={c.id}
+                main={main}
+                nameEditable
+                onChanged={apply}
+                registered={registered}
+                showVision
+                title={c.name}
+                token={token}
+              />
+            ))}
+            {pendingOther && (
+              <RoleChannelCard
+                actions={<Button className="h-8" onClick={() => setPendingOther('')}>取消</Button>}
+                description="新渠道。"
+                id={pendingOther}
+                key={pendingOther}
+                main={main}
+                nameEditable
+                onChanged={resp => { apply(resp); setPendingOther(''); }}
+                registered={registered}
+                title={pendingOther}
+                token={token}
+              />
+            )}
+            {!pendingOther && (
+              <div className="flex gap-2">
+                <input
+                  className={`${inputCls} max-w-xs`}
+                  onChange={e => setNewOtherId(e.target.value)}
+                  onKeyDown={e => { if (e.key === 'Enter') addOther(); }}
+                  placeholder="新渠道 id，如 draw"
+                  value={newOtherId}
+                />
+                <Button disabled={!newOtherId.trim()} onClick={addOther}>添加渠道</Button>
+              </div>
+            )}
+          </section>
+        </div>
+      </section>
+    </div>
   );
 };
