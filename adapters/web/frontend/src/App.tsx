@@ -22,7 +22,7 @@ import { useChatStore } from './store/chatStore';
 import { usePluginsStore } from './store/pluginsStore';
 import { installPluginEditorBus } from './store/pluginRuntime';
 import { useSettingsStore } from './store/settingsStore';
-import { useViewStore } from './store/viewStore';
+import { installConsoleRouteSync, useViewStore } from './store/viewStore';
 import type { Attachment } from './types';
 import { viewRegistry, type AppViewContext } from './views/viewRegistry';
 
@@ -41,7 +41,7 @@ const MainApp = () => {
   const viewingChildConversationKey = useChatStore((state) => state.viewingChildConversationKey);
   const childNodes = useChatStore((state) => state.childNodes);
   const exitChildSession = useChatStore((state) => state.exitChildSession);
-  const { activeNodeId, entryNodeId, pendingProviderOverride, setPendingProviderOverride } = useSettingsStore();
+  const { pendingProviderOverride, setPendingProviderOverride } = useSettingsStore();
   const viewMode = useViewStore(state => state.viewMode);
   // [AutoC 2026-08-26] 订阅 panelOverlay：overlay 开关必须立即反映到布局。
   // 此前 viewRegistry.rightOverlay 用 getState() 命令式读取，没有任何订阅者，
@@ -59,6 +59,8 @@ const MainApp = () => {
   useEffect(() => {
     installPluginEditorBus();
   }, []);
+  // 视图/页签与地址栏双向同步；只在登录后的主应用里装，登录页不改写地址，登录后仍落到链接指向的页签。
+  useEffect(() => installConsoleRouteSync(), []);
   const viewingChildNode = viewingChildSessionId ? childNodes[viewingChildSessionId] : undefined;
   const activeSessionId = viewingChildSessionId || activeConversation?.sessionId || '';
   // [2026-06-03] Why: child-session navigation renders a different chat stream while
@@ -105,13 +107,12 @@ const MainApp = () => {
   }, [setConnected]);
 
   const handleSend = async (text: string, attachments?: Attachment[]) => {
-    const nodeId = activeNodeId || entryNodeId || undefined;
     // [2026-06-16] Pass the welcome-page model selection so the backend applies it
     // during session creation, before the first task runs.
     const override = pendingProviderOverride && Object.keys(pendingProviderOverride).length > 0
       ? pendingProviderOverride
       : null;
-    await sendMessage(text, attachments, nodeId, override);
+    await sendMessage(text, attachments, override);
     if (override) setPendingProviderOverride(null);
   };
 
@@ -159,6 +160,7 @@ const MainApp = () => {
         header={view.header(viewContext)}
         mainTop={view.mainTop?.(viewContext)}
         logPanel={view.rightBottom?.(viewContext)}
+        regionKey={viewMode === 'settings' ? `settings:${activeSettingsTab}` : `chat:${activeSessionId}`}
         rightOverlay={view.rightOverlay?.(viewContext)}
         rightPanel={view.rightTop?.(viewContext)}
         sidebar={view.sidebar(viewContext)}

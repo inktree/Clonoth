@@ -232,8 +232,8 @@ export const ModelSettingsPage = () => {
         ))}
       </nav>
 
-      <section className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4 sm:p-6" onScroll={onScroll} ref={scrollRef}>
-        <div className="mx-auto max-w-3xl space-y-5">
+      <section className="min-h-0 min-w-0 flex-1 overflow-y-auto p-[var(--duties-page-inset)]" onScroll={onScroll} ref={scrollRef}>
+        <div className="mx-auto max-w-[var(--duties-page-max)] space-y-5">
           <div className="flex flex-wrap gap-1 md:hidden">
             {SECTIONS.map(s => (
               <button

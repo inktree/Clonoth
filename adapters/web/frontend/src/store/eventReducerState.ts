@@ -293,6 +293,10 @@ export function describeAbortReason(reason: string): string {
 export function summarizeEvent(event: SupervisorEvent): string | undefined {
   const payload = getPayload(event);
 
+  if (event.type === 'llm_request_aborted') {
+    return describeAbortReason(getString(payload.reason));
+  }
+
   if (event.type === 'handoff_progress') {
     return getString(payload.message) || undefined;
   }
