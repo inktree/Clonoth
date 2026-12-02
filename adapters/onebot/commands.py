@@ -1,4 +1,4 @@
-"""QQ admin commands: model switch, proactive send, clear group memory."""
+"""QQ admin commands: drawing, model switch, proactive send, clear group memory."""
 from __future__ import annotations
 
 import logging
@@ -7,10 +7,7 @@ from .config import ALLOWED_GROUPS
 from .config import ALLOWED_PRIVATE_USERS
 from .config import ALLOW_PRIVATE_FRIENDS
 from .config import CLONOTH_WORKSPACE
-from .send_contract import IdempotencyClaim
 from .send_contract import OutboundSendContext
-from .send_contract import make_idempotency_key
-from .send_contract import protected_claim_send
 from collections import defaultdict
 from nonebot.adapters.onebot.v11 import Bot
 from nonebot.adapters.onebot.v11 import Event
@@ -25,9 +22,12 @@ import contextlib
 import hashlib
 import json
 import re
+import sys
 import uuid
 
-from . import access, inbound_attachments, message_parse, profiles, send, state
+from clonoth_sdk.outbound_store import OutboundOwnershipError
+
+from . import access, behavior, inbound_attachments, message_parse, profiles, routing, send, state
 
 logger = logging.getLogger("nonebot.plugin.clonoth_agent")
 
@@ -49,6 +49,65 @@ def _forward_nodes_from_cached_reply(bot: Bot, reply_message_id: Any) -> list[di
         user_id=item.get("sender_id") or getattr(bot, "self_id", "") or "10000",
     )
     return [node] if node else []
+
+
+def _drawtools_help_text() -> str:
+    return (
+        "【NovelAI 生图命令】\n"
+        "1) /生图 画一个穿着西装的帅哥\n"
+        "   直接进入绘图节点并生成图片。\n"
+        "2) /生图 初音未来，画风用可爱风\n"
+        "   可在需求里指定画风/预设。\n"
+        "3) /生图 给我初音未来的NAI提示词，不要画\n"
+        "   只输出绘图 tag / prompt，不调用生图。\n"
+        "4) /画师串列表\n"
+        "   查看可用绘图预设。\n"
+        "5) /切换画师串 可爱风\n"
+        "   切换默认绘图预设。\n"
+        "支持别名：/画图、/绘图、/nai、/draw。"
+    )
+
+
+def _load_drawtools_preset_manager():
+    drawtools_dir = Path(CLONOTH_WORKSPACE) / "tools" / "drawtools"
+    if str(drawtools_dir) not in sys.path:
+        sys.path.insert(0, str(drawtools_dir))
+    from preset_manager import list_presets, switch_preset  # type: ignore
+    return list_presets, switch_preset
+
+
+async def _maybe_handle_drawtools_command(user_text: str) -> str | None:
+    """处理 QQ 侧绘图帮助/预设命令；返回回复文本，None 表示不是命令。"""
+    text = (user_text or "").strip()
+    if not text:
+        return None
+    if state._DRAW_HELP_RE.match(text):
+        return _drawtools_help_text()
+    if state._DRAW_PRESET_LIST_RE.match(text):
+        try:
+            list_presets, _switch_preset = _load_drawtools_preset_manager()
+            presets = list_presets()
+        except Exception as exc:
+            logger.warning("list draw presets failed: %s", exc, exc_info=True)
+            return f"读取绘图预设失败：{exc}"
+        if not presets:
+            return "当前没有可用绘图预设。"
+        lines = []
+        for item in presets:
+            mark = "✅ " if item.get("selected") else "   "
+            lines.append(f"{mark}{item.get('name') or item.get('id')}（id: {item.get('id')}，model: {item.get('model')}，CFG: {item.get('scale')}，steps: {item.get('steps')}）")
+        return "【可用画师串/绘图预设】\n" + "\n".join(lines) + "\n切换：/切换画师串 <名称或id>"
+    switch_match = state._DRAW_PRESET_SWITCH_RE.match(text)
+    if switch_match:
+        preset_ref = switch_match.group(1).strip()
+        try:
+            _list_presets, switch_preset = _load_drawtools_preset_manager()
+            preset = switch_preset(preset_ref)
+        except Exception as exc:
+            logger.warning("switch draw preset failed: %s", exc, exc_info=True)
+            return f"切换绘图预设失败：没找到“{preset_ref}”，可发送 /画师串列表 查看可用项。"
+        return f"已切换默认画师串：{preset.get('name') or preset.get('id')}（id: {preset.get('id')}）"
+    return None
 
 
 async def _maybe_handle_model_command(
@@ -517,45 +576,12 @@ async def _send_forward_nodes(
     *,
     send_context: OutboundSendContext | None = None,
 ) -> None:
-    target_dict = _target_to_send_dict(target)
     identity = "forward-nodes:" + hashlib.sha256(
         json.dumps(nodes, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
     ).hexdigest()
-    context = (send_context or OutboundSendContext()).child(identity)
-    key = make_idempotency_key(
-        target_dict, identity, event_id=context.idempotency_key or context.event_id,
+    await send.send_forward(
+        bot, _target_to_send_dict(target), nodes, send_context=send_context, identity=identity,
     )
-    claim = await state._outbound_idempotency.begin(key)
-    if not claim.acquired and claim.state == "pending":
-        resolved = await state._outbound_idempotency.wait_for_resolution(key)
-        claim = (
-            await state._outbound_idempotency.begin(key)
-            if resolved is None else IdempotencyClaim(key, False, resolved)
-        )
-    if not claim.acquired:
-        return
-    heartbeat = asyncio.create_task(send._heartbeat_idempotency_claim(claim))
-    try:
-        async def send_forward() -> Any:
-            if target.target_type == "group":
-                return await bot.call_api(
-                    "send_group_forward_msg", group_id=int(target.target_id), messages=nodes,
-                )
-            return await bot.call_api(
-                "send_private_forward_msg", user_id=int(target.target_id), messages=nodes,
-            )
-
-        await protected_claim_send(
-            state._outbound_idempotency,
-            claim,
-            send_forward,
-            sent_ttl=send._sent_ttl_for_context(context),
-            message_id_getter=send._extract_sent_message_id,
-        )
-    finally:
-        heartbeat.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await heartbeat
 
 
 def _filter_attachments_by_kind(
@@ -632,7 +658,7 @@ async def _maybe_handle_proactive_command(
         if attachment is None:
             return file_error
         await send._send_attachments(
-            bot, send_target, [attachment], send_context=send_context,
+            bot, send_target, [attachment], send_context=send_context, cfg=behavior.current(),
         )
         return f"已向{label}发送文件：{attachment.get('name') or attachment.get('path')}"
 
@@ -814,17 +840,6 @@ def _may_clear_context(event: Event) -> bool:
     return role in {"owner", "admin"}
 
 
-async def _drop_queued_inbound(conversation_key: str) -> bool:
-    """丢弃该会话尚未提交的排队消息，避免清空后旧消息又被送进新会话。"""
-    async with state._qq_queue_condition:
-        item = state._qq_queue_by_key.pop(conversation_key, None)
-        if item is None:
-            return False
-        with contextlib.suppress(ValueError):
-            state._qq_queue.remove(item)
-        return True
-
-
 async def _maybe_handle_clear_context_command(
     *,
     event: Event,
@@ -835,7 +850,7 @@ async def _maybe_handle_clear_context_command(
 
     清理范围：Supervisor 会话（含在途任务、子会话、上下文文件）、适配器本地的
     群聊历史缓存，以及该会话尚在队列中的消息。不影响长期记忆（见 /清除群记忆）。
-    返回回复文本；None 表示不是本命令。
+    返回回复文本；None 表示不是本命令；空串表示已重投、不额外回复（重投的那条回复本身就是反馈）。
     """
     if not _is_clear_context_command(user_text):
         return None
@@ -844,7 +859,8 @@ async def _maybe_handle_clear_context_command(
     if state._client is None:
         return "Clonoth Agent 尚未初始化，请稍后重试。"
 
-    dropped = await _drop_queued_inbound(conversation_key)
+    # 丢弃防抖窗口里尚未提交的消息，避免清空后旧消息又被送进新会话。
+    dropped = routing.MERGE.drop(conversation_key)
     try:
         result = await state._client.reset_conversation(conversation_key)
     except Exception as exc:
@@ -864,3 +880,29 @@ async def _maybe_handle_clear_context_command(
     )
     where = "本群" if isinstance(event, GroupMessageEvent) else "当前私聊"
     return f"🧹 已清空{where}上下文，下一条消息将开启新对话。"
+
+
+async def _maybe_handle_resend_command(*, user_text: str, conversation_key: str) -> str | None:
+    """处理 /重发：重新投递本会话最近一条死信（没有死信时为最近一条已发送的最终回复）。
+
+    会话内任何人可用，只作用于本会话。这是 EventRouter.force_replay 的唯一调用方；
+    歧义超时的死信可能其实已送达，重发会重复一条（死信提示文案已写明）。
+    返回回复文本；None 表示不是本命令。
+    """
+    if not state._RESEND_RE.match(str(user_text or "").strip()):
+        return None
+    router = state._event_router
+    if router is None:
+        return "Clonoth Agent 尚未初始化，请稍后重试。"
+    record = router.latest_replayable(conversation_key)
+    if record is None:
+        return "本会话没有可以重发的回复。"
+    try:
+        router.force_replay(event_id=record.event_id, seq=record.seq, record_type=record.record_type)
+    except OutboundOwnershipError:
+        return "上一条回复正在投递中，请稍等。"
+    logger.info(
+        "onebot_resend_requested",
+        extra={"conversation_key": conversation_key, "event_seq": record.seq, "status": record.status},
+    )
+    return ""

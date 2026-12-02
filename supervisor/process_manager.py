@@ -102,20 +102,11 @@ class ProcessManager:
         self.onebot_port = get_int(runtime_cfg, "supervisor.process_manager.onebot_port", 18080, min_value=1, max_value=65535)
         self.onebot_entry_node = get_str(runtime_cfg, "supervisor.process_manager.onebot_entry_node", "qq.orchestrator")
         self.napcat_quick_login = get_str(runtime_cfg, "supervisor.process_manager.napcat_quick_login", "")
-        # Legacy: CLONOTH_ADMIN_QQ_USERS in .env takes precedence (adapters/onebot/config.py).
-        self.onebot_superusers = get_str(runtime_cfg, "supervisor.process_manager.onebot_superusers", "")
         self.onebot_owner_id = get_str(runtime_cfg, "supervisor.process_manager.onebot_owner_id", "")
         self.onebot_owner_name = get_str(runtime_cfg, "supervisor.process_manager.onebot_owner_name", "")
         self.onebot_voice_input = get_bool(runtime_cfg, "supervisor.process_manager.onebot_voice_input", True)
-        self.onebot_voice_reply = get_bool(runtime_cfg, "supervisor.process_manager.onebot_voice_reply", False)
-        self.onebot_voice_reply_on_voice_input = get_bool(runtime_cfg, "supervisor.process_manager.onebot_voice_reply_on_voice_input", True)
-        self.onebot_voice_reply_auto_on_text = get_bool(runtime_cfg, "supervisor.process_manager.onebot_voice_reply_auto_on_text", True)
-        self.onebot_voice_reply_private = get_bool(runtime_cfg, "supervisor.process_manager.onebot_voice_reply_private", True)
-        self.onebot_voice_reply_group = get_bool(runtime_cfg, "supervisor.process_manager.onebot_voice_reply_group", True)
         self.onebot_delete_audio_after_use = get_bool(runtime_cfg, "supervisor.process_manager.onebot_delete_audio_after_use", True)
         self.onebot_tts_format = get_str(runtime_cfg, "supervisor.process_manager.onebot_tts_format", "wav")
-        self.onebot_tts_voice = get_str(runtime_cfg, "supervisor.process_manager.onebot_tts_voice", "")
-        self.onebot_tts_instruction = get_str(runtime_cfg, "supervisor.process_manager.onebot_tts_instruction", "")
 
         # 注册清理：supervisor 退出时杀掉所有子进程
         atexit.register(self._cleanup)
@@ -282,19 +273,11 @@ class ProcessManager:
                 "CLONOTH_URL": self.supervisor_url,
                 "CLONOTH_WORKSPACE": str(self.workspace_root),
                 "CLONOTH_ENTRY_NODE": self.onebot_entry_node,
-                "CLONOTH_QQ_SUPERUSERS": getattr(self, "onebot_superusers", ""),
                 "CLONOTH_QQ_OWNER_ID": self.onebot_owner_id,
                 "CLONOTH_QQ_OWNER_NAME": self.onebot_owner_name,
                 "CLONOTH_ONEBOT_VOICE_INPUT": str(self.onebot_voice_input).lower(),
-                "CLONOTH_ONEBOT_VOICE_REPLY": str(self.onebot_voice_reply).lower(),
-                "CLONOTH_ONEBOT_VOICE_REPLY_ON_VOICE_INPUT": str(self.onebot_voice_reply_on_voice_input).lower(),
-                "CLONOTH_ONEBOT_VOICE_REPLY_AUTO_ON_TEXT": str(self.onebot_voice_reply_auto_on_text).lower(),
-                "CLONOTH_ONEBOT_VOICE_REPLY_PRIVATE": str(self.onebot_voice_reply_private).lower(),
-                "CLONOTH_ONEBOT_VOICE_REPLY_GROUP": str(self.onebot_voice_reply_group).lower(),
                 "CLONOTH_ONEBOT_DELETE_AUDIO_AFTER_USE": str(self.onebot_delete_audio_after_use).lower(),
                 "CLONOTH_ONEBOT_TTS_FORMAT": self.onebot_tts_format,
-                "CLONOTH_ONEBOT_TTS_VOICE": self.onebot_tts_voice,
-                "CLONOTH_ONEBOT_TTS_INSTRUCTION": self.onebot_tts_instruction,
             },
         )
 

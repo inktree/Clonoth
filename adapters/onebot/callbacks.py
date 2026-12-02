@@ -18,7 +18,7 @@ from typing import List
 from typing import Optional
 import time
 
-from . import approval, commands, message_parse, send, state, voice
+from . import approval, behavior, commands, message_parse, reactions, send, state, voice
 
 logger = logging.getLogger("nonebot.plugin.clonoth_agent")
 
@@ -108,12 +108,8 @@ class TangQiuCallbacks:
             # 并用 send_reply 发送 "✓ 完成"/"⚠️ 已取消" 等进度收尾状态；QQ 没有进度卡片，
             # 忽略即可。正文由 SDK 另走 send_to_channel 投递。
             return
-        bot = platform_data.get("bot") or send._get_fallback_bot()
+        bot = send._require_bot(platform_data.get("bot"), f"send_reply session={trigger.session_id}")
         target = send._target_from_platform_data(platform_data) or state.ANON.target_from_conversation_key(trigger.conversation_key)
-        if not bot:
-            raise OneBotSendContractError(
-                f"send_reply missing bot for session={trigger.session_id}"
-            )
         if not target:
             raise OneBotSendContractError(
                 f"send_reply missing target for session={trigger.session_id}"
@@ -127,9 +123,9 @@ class TangQiuCallbacks:
         final_text = text or ""
         if final_text:
             from .emoji_handler import _extract_reactions
-            final_text, reactions = _extract_reactions(final_text)
-            if reactions:
-                await self.add_reactions(trigger, reactions)
+            final_text, react_ids = _extract_reactions(final_text)
+            if react_ids:
+                await self.add_reactions(trigger, react_ids)
         source_attachments = platform_data.get("_source_attachments")
         if not isinstance(source_attachments, list):
             source_attachments = []
@@ -143,11 +139,12 @@ class TangQiuCallbacks:
             input_modality=str(platform_data.get("_qq_input_modality") or "text"),
             conversation_key=trigger.conversation_key,
         )
-        # 2026-05-03 修改原因：最终回复到达时，触发消息上可能仍残留生命周期 React。
-        # 做法是调用统一清理函数移除 76、281、178、97、326，目的在于把本轮
-        # 新增的推理和工具阶段也纳入最终收尾。
-        event = platform_data.get("event")
-        await send._clear_message_reacts(bot, event)
+        # 回执：任务失败（action_type == fail）记失败，否则记完成；SDK 随后 ack。
+        failed = getattr(send_context, "action_type", "") == "fail"
+        await reactions.mark(
+            bot, platform_data.get("event"), platform_data, "failed" if failed else "done",
+            behavior.current().receipt,
+        )
 
     async def send_reply_attachment(self, session_id: str, path: str, *args: Any, **kwargs: Any) -> None:
         """兼容旧式 session_id 附件回调；当前 SDK 通常把附件放在 send_reply 中。"""
@@ -156,11 +153,7 @@ class TangQiuCallbacks:
             raise OneBotSendContractError(
                 f"send_reply_attachment missing target for session={session_id}"
             )
-        bot = target.get("bot") or send._get_fallback_bot()
-        if not bot:
-            raise OneBotSendContractError(
-                f"send_reply_attachment missing bot for session={session_id}"
-            )
+        bot = send._require_bot(target.get("bot"), f"send_reply_attachment session={session_id}")
         await send._send_attachment_path(bot, target, Path(path))
 
     async def send_intermediate_reply(
@@ -175,12 +168,8 @@ class TangQiuCallbacks:
         if not text:
             return
         platform_data = trigger.platform_data
-        bot = platform_data.get("bot") or send._get_fallback_bot()
+        bot = send._require_bot(platform_data.get("bot"), f"send_intermediate_reply session={trigger.session_id}")
         target = send._target_from_platform_data(platform_data) or state.ANON.target_from_conversation_key(trigger.conversation_key)
-        if not bot:
-            raise OneBotSendContractError(
-                f"send_intermediate_reply missing bot for session={trigger.session_id}"
-            )
         if not target:
             raise OneBotSendContractError(
                 f"send_intermediate_reply missing target for session={trigger.session_id}"
@@ -189,34 +178,27 @@ class TangQiuCallbacks:
             trigger=trigger,
             platform_data=callback_data.get("platform_data"),
         )
-        # 2026-05-03 修改原因：中间回复回调表示 Clonoth 已经开始产出用户可见内容。
-        # 做法是通过统一阶段切换进入 writing，目的在于从 281、178 或 97 中
-        # 任一状态平滑切到 326，并继续让 React API 失败不影响中间文本发送。
-        event = platform_data.get("event")
-        await send._switch_react_stage(bot, event, platform_data, "writing")
         # 提取 [REACT:ID] 标记
         from .emoji_handler import _extract_reactions
-        text, reactions = _extract_reactions(text)
-        if reactions:
-            await self.add_reactions(trigger, reactions)
+        text, react_ids = _extract_reactions(text)
+        if react_ids:
+            await self.add_reactions(trigger, react_ids)
         # 中间回复只发送显式 <tts> 段，不因语音输入自动整段合成。
-        text, voice_segments = voice.voice_plan(text or "", target, "text")
+        text, voice_segments = voice.voice_plan(text or "", target, "text", behavior.current().voice_reply)
         if voice_segments:
             await voice.send_voice_segments(bot, target, trigger.conversation_key, voice_segments)
         if text:
             source_attachments = platform_data.get("_source_attachments")
             if not isinstance(source_attachments, list):
                 source_attachments = []
-            if await send._send_split_text(
+            await send._send_split_text(
                 bot,
                 target,
                 text,
                 source_attachments=source_attachments,
                 send_context=send_context,
-            ):
-                conv_key = target.get("conversation_key")
-                if conv_key:
-                    send._mark_qq_reply_finished(str(conv_key))
+                cfg=behavior.current(),
+            )
 
     async def send_to_channel(
         self,
@@ -241,11 +223,7 @@ class TangQiuCallbacks:
         # qq_forward op=recent 的查询 bucket 保持一致。
         if not target.get("conversation_key"):
             target["conversation_key"] = state.ANON.real_conversation_key(conversation_key)
-        bot = state._conversation_bots.get(conversation_key) or send._get_fallback_bot()
-        if not bot:
-            raise OneBotSendContractError(
-                f"send_to_channel missing bot for conversation={conversation_key}"
-            )
+        bot = send._require_bot(state._conversation_bots.get(conversation_key), f"send_to_channel conversation={conversation_key}")
         send_context = delivery_context or context_from_sources(
             platform_data=callback_data.get("platform_data"),
             conversation_key=conversation_key,
@@ -264,7 +242,7 @@ class TangQiuCallbacks:
     async def edit_status_message(self, trigger: TriggerInfo, content: str) -> None:
         return None
 
-    async def update_progress(self, trigger: TriggerInfo, state: MainTaskState) -> None:
+    async def update_progress(self, trigger: TriggerInfo, main_state: MainTaskState) -> None:
         """根据主任务进度切换触发消息上的 React 表情。"""
         # 2026-05-03 修改原因：EventRouter 不展示 QQ 进度文本，但 QQ 侧需要补齐
         # React 链中的 LLM 推理和工具阶段。做法是读取 MainTaskState.stream_parts
@@ -274,22 +252,15 @@ class TangQiuCallbacks:
         event = platform_data.get("event")
         if not event or not hasattr(event, "message_id"):
             return
-        bot = platform_data.get("bot") or send._get_fallback_bot()
+        bot = send._live_bot(platform_data.get("bot"))
         if not bot:
             return
 
         target = send._target_from_platform_data(platform_data) or state.ANON.target_from_conversation_key(trigger.conversation_key)
-        has_tool_progress = any("执行" in record and "个工具" in record for record in state.progress_records)
-        has_search_progress = any(send._progress_mentions_search(record) for record in state.progress_records)
-        if has_tool_progress or has_search_progress:
-            await send._switch_react_stage(bot, event, platform_data, "tool")
-            # [2026-09-17] 只在搜索真正进行中（已开始执行、尚无结果行）才发可见提示；
-            # 搜索结束后即使任务仍在运行（生成回复/投递中）也不再刷“还在搜索中”。
-            if target and send._search_in_progress(state.progress_records):
-                await send._maybe_send_search_progress_notice(bot, target, platform_data)
-            return
-        if state.stream_parts:
-            await send._switch_react_stage(bot, event, platform_data, "thinking")
+        # 只在搜索真正进行中（已开始执行、尚无结果行）才发可见提示；
+        # 搜索结束后即使任务仍在运行（生成回复/投递中）也不再刷“还在搜索中”。
+        if target and send._search_in_progress(main_state.progress_records):
+            await send._maybe_send_search_progress_notice(bot, target, platform_data, behavior.current().notices)
 
     async def on_delivery_dead_letter(
         self,
@@ -313,7 +284,7 @@ class TangQiuCallbacks:
         if event_type == "intermediate_reply":
             return
         platform_data: Dict[str, Any] = trigger.platform_data if trigger is not None else {}
-        bot = platform_data.get("bot") or state._conversation_bots.get(conversation_key) or send._get_fallback_bot()
+        bot = send._live_bot(platform_data.get("bot") or state._conversation_bots.get(conversation_key))
         target = None
         if platform_data:
             target = send._target_from_platform_data(platform_data)
@@ -322,14 +293,9 @@ class TangQiuCallbacks:
             if target is not None and not target.get("conversation_key"):
                 target["conversation_key"] = state.ANON.real_conversation_key(conversation_key)
         conv_key = str((target or {}).get("conversation_key") or conversation_key or "")
-        if conv_key:
-            send._mark_qq_reply_finished(conv_key)
         event = platform_data.get("event")
         if bot and event is not None:
-            try:
-                await send._clear_message_reacts(bot, event)
-            except Exception:
-                logger.debug("clear reacts after dead letter failed", exc_info=True)
+            await reactions.mark(bot, event, platform_data, "failed", behavior.current().receipt)
         if not bot or not target:
             logger.warning(
                 "onebot_dead_letter_notice_skipped",
@@ -340,7 +306,7 @@ class TangQiuCallbacks:
         context = commands._request_send_context("dead-letter-notice", str(notice_identity), conv_key)
         try:
             await send._send_qq_message(
-                bot, target, state._DELIVERY_DEAD_LETTER_NOTICE,
+                bot, target, behavior.current().notices.dead_letter,
                 send_context=context,
                 content_identity=f"dead-letter:{notice_identity}",
             )
@@ -419,7 +385,7 @@ class TangQiuCallbacks:
             logger.warning("approval denied on QQ: no admin users configured id=%s operation=%s", approval_id, operation)
             return
 
-        bot = send._get_fallback_bot()
+        bot = send._live_bot()
         if not bot:
             logger.warning("approval review pending but no QQ bot available: id=%s operation=%s", approval_id, operation)
             return
@@ -464,21 +430,16 @@ class TangQiuCallbacks:
     async def refresh_typing(self, trigger: TriggerInfo) -> None:
         return None
 
-    async def add_reactions(self, trigger: TriggerInfo, reactions: List[str]) -> None:
+    async def add_reactions(self, trigger: TriggerInfo, emoji_ids: List[str]) -> None:
         """在 QQ 消息上添加表情反应。"""
         platform_data = trigger.platform_data
-        bot = platform_data.get("bot") or send._get_fallback_bot()
+        bot = send._live_bot(platform_data.get("bot"))
         event = platform_data.get("event")
         if not bot or not event or not hasattr(event, "message_id"):
             return
-        for emoji_id in reactions:
-            eid = emoji_id.strip()
-            if not eid:
-                continue
-            try:
-                await bot.call_api("set_msg_emoji_like", message_id=int(event.message_id), emoji_id=eid, set=True)
-            except Exception:
-                pass
+        cfg = behavior.current().receipt
+        for emoji_id in emoji_ids:
+            await reactions.set_reaction(bot, event, emoji_id.strip(), True, cfg)
 
     async def on_task_created(self, trigger: TriggerInfo, task_id: str) -> None:
         return None

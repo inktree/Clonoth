@@ -485,18 +485,67 @@ class OutboundStore:
                 )
             if record.status == "delivering" and record.lease_until > time.time():
                 raise OutboundOwnershipError(f"cannot force replay active delivery: {record.key}")
+            # 重投从现在重新计等待时间：否则超过 outbound_max_pending_age 的旧回复会被 expire_pending
+            # 立刻重新转成死信，/重发 只得到一条死信提示。
             self._db.execute(
                 """UPDATE outbound SET status='pending',owner='',lease_until=0,next_retry=0,
-                last_error='',replay_generation=replay_generation+1 WHERE key=?""",
-                (record.key,),
+                last_error='',received_at=?,replay_generation=replay_generation+1 WHERE key=?""",
+                (time.time(), record.key),
             )
             row = self._db.execute("SELECT * FROM outbound WHERE key=?", (record.key,)).fetchone()
         return self._record(row)
 
+    def expire_pending(
+        self, *, max_age: float, now: float | None = None,
+    ) -> list[OutboundRecord]:
+        """Turn retryable rows older than ``max_age`` into dead letters.
+
+        Only ``pending`` rows move; an in-flight ``delivering`` row keeps its lease.
+        A late reply hours after the question is worse than an explicit resend.
+        """
+        current = time.time() if now is None else now
+        cutoff = current - max(0.0, max_age)
+        with self._transaction():
+            rows = self._db.execute(
+                "SELECT * FROM outbound WHERE status='pending' AND received_at<=? ORDER BY seq,received_at",
+                (cutoff,),
+            ).fetchall()
+            if not rows:
+                return []
+            self._db.execute(
+                """UPDATE outbound SET status='dead_letter',owner='',lease_until=0,next_retry=0,
+                last_error=CASE WHEN last_error='' THEN 'pending_expired' ELSE last_error END
+                WHERE status='pending' AND received_at<=?""",
+                (cutoff,),
+            )
+        expired = [self._record(row) for row in rows]
+        for record in expired:
+            record.status = "dead_letter"
+        return expired
+
+    def latest_replayable(self, conversation_key: str) -> OutboundRecord | None:
+        """The conversation's most recent reply: a dead letter or a sent final reply.
+
+        Ordered by time, not seq: the server seq restarts when its event log is reset,
+        so an old row can carry a larger seq than today's replies. A dead letter older
+        than a later delivered reply is stale and must not win.
+        """
+        key = str(conversation_key or "")
+        if not key:
+            return None
+        row = self._db.execute(
+            """SELECT * FROM outbound
+            WHERE (status='dead_letter' OR (status='sent' AND record_type='outbound_message'))
+            AND json_extract(delivery_json,'$.conversation_key')=?
+            ORDER BY received_at DESC,seq DESC LIMIT 1""",
+            (key,),
+        ).fetchone()
+        return self._record(row) if row is not None else None
+
     def prune_sent(
         self, *, ttl_seconds: float, max_rows: int, now: float | None = None,
     ) -> int:
-        """Reclaim sent event JSON only; never touch recoverable/failed rows."""
+        """Reclaim sent rows and dead letters past the TTL; never touch pending/delivering."""
         current = time.time() if now is None else now
         cutoff = current - max(0.0, ttl_seconds)
         removed = 0
@@ -505,6 +554,11 @@ class OutboundStore:
             cursor = self._db.execute(
                 "DELETE FROM outbound WHERE status='sent' AND seq<=? AND sent_at>0 AND sent_at<=?",
                 (cursor_seq, cutoff),
+            )
+            removed += max(0, cursor.rowcount)
+            cursor = self._db.execute(
+                "DELETE FROM outbound WHERE status='dead_letter' AND received_at<=?",
+                (cutoff,),
             )
             removed += max(0, cursor.rowcount)
             if max_rows > 0:

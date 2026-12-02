@@ -134,8 +134,11 @@ export async function updateModelPricing(
 // ── Monitor（消息全链路与配置变更，后端从事件日志等现有数据源投影，supervisor/monitor.py）──
 
 export type FlowStatus = 'replied' | 'failed' | 'dead_letter' | 'running' | 'cancelled' | 'no_reply';
-/** not_applicable：该会话所在渠道没有投递回执机制（如 cli）。 */
-export type DeliveryOutcome = 'sent' | 'retry' | 'dead_letter' | 'unknown' | 'not_applicable';
+/** 投递结论（supervisor/monitor.delivery_state）：failed 确认失败，unknown 结果不明，pending 还没有终局回执；
+ * not_applicable：该会话所在渠道没有投递回执机制（如 cli）。 */
+export type DeliveryOutcome = 'sent' | 'failed' | 'unknown' | 'pending' | 'not_applicable';
+/** 适配器上报的原始回执 outcome。 */
+export type ReceiptOutcome = 'sent' | 'retry' | 'dead_letter';
 
 export interface MonitorFlowSummary {
   inbound_seq: number;
@@ -193,7 +196,7 @@ export interface MonitorLlmCall {
 export interface MonitorReceipt {
   seq: number;
   ts: string;
-  outcome: DeliveryOutcome;
+  outcome: ReceiptOutcome;
   ambiguous: boolean;
   attempt: number | null;
   replay_generation: number | null;
@@ -219,7 +222,7 @@ export interface MonitorTimelineItem {
   task_id?: string;
   status?: string;
   llm_request_id?: string | null;
-  outcome?: DeliveryOutcome;
+  outcome?: ReceiptOutcome;
 }
 
 export interface MonitorFlow {
@@ -956,6 +959,47 @@ export async function updateAudioConfig(token: string, data: AudioConfigUpdate):
     headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
     body: JSON.stringify(data),
   });
+  return resp.json();
+}
+
+/** data/config.yaml 的 qq: 段（字段与取值范围见 clonoth_qq_behavior.py）。保存后下一条消息生效。 */
+export interface QQBehavior {
+  group_trigger: 'mention_only' | 'prefix' | 'all';
+  trigger_prefixes: string[];
+  preempt: boolean;
+  quote_trigger: boolean;
+  debounce: { private_seconds: number };
+  split: 'model' | 'paragraph' | 'sentence';
+  chunk_chars: number;
+  pacing: { chars_per_second: number; min_gap_seconds: number; max_gap_seconds: number; max_total_seconds: number };
+  forward: { enabled: boolean; char_threshold: number; segment_threshold: number; image_threshold: number; nickname: string };
+  receipt: { reactions: boolean; processing_emoji: string; done_emoji: string; failed_emoji: string };
+  strip_markdown_asterisk: boolean;
+  strip_markdown_underscore: boolean;
+  auto_like_times: number;
+  voice_reply: { enabled: boolean; on_voice_input: boolean; auto_on_text: boolean; private: boolean; group: boolean };
+  notices: {
+    task_failed: string; dead_letter: string; search_first: string; search_still: string;
+    search_interval_seconds: number; search_max: number;
+  };
+}
+
+export async function getQQBehavior(token: string): Promise<QQBehavior> {
+  const resp = await apiFetch('/config/qq-behavior', { headers: authHeaders(token) });
+  return resp.json();
+}
+
+/** 校验失败时后端返回 422，detail 为问题列表；这里拼成一条错误信息抛出。 */
+export async function updateQQBehavior(token: string, data: QQBehavior): Promise<QQBehavior> {
+  const resp = await _fetch('/config/qq-behavior', jsonInit(token, 'PUT', data));
+  if (!resp.ok) {
+    let detail = '';
+    try {
+      const body = await resp.json();
+      detail = Array.isArray(body.detail) ? body.detail.join('；') : String(body.detail || '');
+    } catch { /* ignore */ }
+    throw new Error(`${resp.status}${detail ? ` ${detail}` : ''}`);
+  }
   return resp.json();
 }
 
