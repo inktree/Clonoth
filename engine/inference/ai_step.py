@@ -17,8 +17,6 @@ from .llm_call import (
     _build_messages_for_provider,
     _call_llm_with_retry,
     _build_failure_action,
-    _is_retryable_error,
-    _RETRYABLE_STATUS_CODES,
     call_provider_once,
 )
 from .pseudo_handlers import _handle_pseudo_tool
@@ -60,7 +58,7 @@ from .tool_format import (
     sanitize_control_tool_history,
 )
 from .message_model import MessageMeta, set_message_meta
-from providers.base import BaseProvider, ToolCall, ProviderResponse
+from providers.base import BaseProvider
 # Phase 3 Hook System：引入 hook registry 与上下文对象。
 # 原因：before_tool_call 的业务检查要从 ai_step.py 的硬编码分支迁出。
 # 做法：ai_step 只负责构造 HookContext 并触发 registry；具体规则由 handler 实现。
@@ -1015,6 +1013,66 @@ def _persist_tool_results(
 #  AI 节点主执行函数
 # ---------------------------------------------------------------------------
 
+async def _fire_after_llm_call(ls: _LoopState, step: int, resp) -> tuple[HookContext, Any]:
+    """Fire after_llm_call for this step's response; settle what the hooks replaced.
+
+    Handlers may swap ``ctx.response`` (fallback channel, reply quality check),
+    optionally after alternate calls through ``extra.call_provider``, which reuses
+    formatting, request ids, cancellation and preempt handling. Every request of
+    this step whose response is not the one kept has already been shown while
+    streaming; it is voided here, in one place.
+    """
+    # (request id, response, reason the call was made) for this step's own call
+    # and each alternate call, in order.
+    issued: list[tuple[str, Any, str]] = [(ls.rctx.current_llm_request_id, resp, "")]
+
+    async def _call_provider(candidate, *, messages=None, reason: str = ""):
+        result = await call_provider_once(ls, step, candidate, messages=messages, reason=reason)
+        request_id = ls.rctx.current_llm_request_id
+        # A call skipped before any request (channel cooldown) issued no new id.
+        issued.append(("" if request_id == issued[-1][0] else request_id, result, reason))
+        return result
+
+    ctx = HookContext(
+        messages=ls.messages,
+        tools=ls.openai_tools,
+        node=ls.node,
+        provider=ls.provider,
+        rctx=ls.rctx,
+        step=step,
+        response=resp,
+        extra={"loop_state": ls, "call_provider": _call_provider},
+    )
+    result = await hook_registry.afire("after_llm_call", ctx)
+    await _void_replaced_requests(ls, issued, ctx.response)
+    return ctx, result
+
+
+async def _void_replaced_requests(ls: _LoopState, issued: list[tuple[str, Any, str]], kept) -> None:
+    """Mark every issued request other than the kept response's as void (llm_request_aborted).
+
+    The reason of a voided request is that of the call made after it (what
+    superseded it), or its own for the last one. The step continues under the
+    kept response's request id; a response a hook built itself gets a fresh one
+    so the delivered text does not land on a voided card.
+    """
+    kept_id = next((rid for rid, r, _ in issued if r is kept), None)
+    if kept_id is not None and len(issued) == 1:
+        return
+    for i, (request_id, _resp, reason) in enumerate(issued):
+        if not request_id or request_id == kept_id:
+            continue
+        why = issued[i + 1][2] if i + 1 < len(issued) else reason
+        await ls.rctx.emit_event("llm_request_aborted", {
+            "node_id": ls.node.id, "task_id": ls.rctx.task_id,
+            "llm_request_id": request_id, "reason": why or "replaced",
+        })
+    if kept_id:
+        ls.rctx.current_llm_request_id = kept_id
+    else:
+        ls.rctx.begin_llm_request()
+
+
 async def _fire_task_end_hook_if_finish(ls: _LoopState, action: TaskAction, step_count: int) -> TaskAction:
     """Fire on_task_end for successful finish/ask actions and keep the action updated.
 
@@ -1311,36 +1369,13 @@ async def run_ai_node(
         # P0 Task 内核化：记录实际完成的步数
         ls.rctx.completed_steps = step + 1
 
-        # Phase 3 Hook System：LLM 调用后的 usage 统计交给 UsageTracker。
-        # 原因：token 累加是 after_llm_call 的典型横切逻辑。做法：传入响应和
-        # loop state，由 handler 更新 rctx.total_usage。目的：保持 TaskRecord
-        # 用量统计不变，同时从 ai_step.py 中抽出 bookkeeping。
-        # The hook can request one alternate call without knowing LoopState or
-        # duplicating formatting, request IDs, cancellation and preempt handling.
-        async def _call_provider(candidate, *, messages=None):
-            return await call_provider_once(ls, step, candidate, messages=messages)
-
-        _usage_ctx = HookContext(
-            messages=ls.messages,
-            tools=ls.openai_tools,
-            node=ls.node,
-            provider=ls.provider,
-            rctx=ls.rctx,
-            step=step,
-            response=resp,
-            extra={"loop_state": ls, "call_provider": _call_provider},
-        )
-        _usage_result = await hook_registry.afire("after_llm_call", _usage_ctx)
+        # Token usage is counted per actual request inside _call_llm_with_retry.
+        _usage_ctx, _usage_result = await _fire_after_llm_call(ls, step, resp)
         if _usage_result.action is not None:
             return _usage_result.action
         if _usage_result.skip_step:
             continue
-        # [2026-05-24] Allow after_llm_call hooks (e.g. fallback_provider) to
-        # replace the response. Without this, a hook that sets ctx.response to
-        # a successful fallback result would be ignored because the local `resp`
-        # variable still points to the original failed response.
-        if _usage_ctx.response is not resp:
-            resp = _usage_ctx.response
+        resp = _usage_ctx.response
 
         if not resp.ok:
             return _build_failure_action(ls, resp, step)
@@ -1367,40 +1402,6 @@ async def run_ai_node(
                 "step": step,
                 "usage": resp.usage,
             })
-
-        # ---- 从文本中解析工具调用（formatter 统一处理）----
-        if not resp.tool_calls:
-            _parsed = formatter.parse_tool_calls(resp)
-            if _parsed:
-                _clean_text = formatter.get_plain_text(resp)
-                resp = ProviderResponse(
-                    ok=True,
-                    text=_clean_text,
-                    tool_calls=[
-                        ToolCall(id=p.id, name=p.name, arguments=p.arguments)
-                        for p in _parsed
-                    ],
-                    # [refactor 2026-04-18] thinking → reasoning
-                    reasoning=resp.reasoning,
-                    thought_summary=resp.thought_summary,
-                    status_code=resp.status_code,
-                    usage=resp.usage,
-                    inline_data=resp.inline_data,
-                    provider_meta=resp.provider_meta,
-                )
-                # [stream-clean 2026-05-31] Why: JSON tool mode mixes protocol
-                # markers (<<<TOOL_CALL>>>) into stream_delta output. The markers
-                # are needed for parse_tool_calls but should not remain visible
-                # in the frontend. How: after parsing, emit the cleaned plain text
-                # so the frontend can replace dirty stream blocks. Purpose: the
-                # user sees only the final authoritative text, not raw protocol.
-                if _clean_text and _clean_text.strip() and ls.use_stream:
-                    await ls.rctx.emit_event("stream_text_final", {
-                        "node_id": ls.node.id,
-                        "task_id": ls.rctx.task_id,
-                        "llm_request_id": getattr(ls.rctx, "current_llm_request_id", ""),
-                        "text": _clean_text,
-                    })
 
         if resp.tool_calls:
             action = await _handle_tool_calls(ls, resp, step)

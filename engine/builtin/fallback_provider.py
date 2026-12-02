@@ -1,77 +1,40 @@
 """Fallback Provider Plugin — auto-switch to backup API on primary failure.
 
 Why: when the primary LLM provider exhausts retries (429/5xx), the task fails
-with no recourse. How: hook into after_llm_call, detect non-OK responses for
-retryable status codes, and replay the same request against fallback providers
-listed in data/config.yaml. Purpose: improve availability without modifying
-core llm_call.py or ai_step.py.
+with no recourse. How: hook into after_llm_call, take over failures that
+providers.failure.classify marks try_next, and replay the same request against
+fallback providers listed in data/config.yaml. Purpose: improve availability
+without modifying core llm_call.py or ai_step.py.
 """
 from __future__ import annotations
 
-import inspect
 import logging
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from .result import hook_result
 import clonoth_channels as chn
+from clonoth_runtime import load_runtime_config
+from engine.channel_cooldown import cooldown_scope
+from engine.model import channel_provider, create_provider, provider_options_for
 from engine.protocol import TaskAction
 from engine.vision import model_has_vision
+from providers.failure import classify
 
 
 logger = logging.getLogger(__name__)
-
-_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 PLUGIN_META = {
     "handler_class": "FallbackProviderHandler",
     "hook_points": [
         ("after_llm_call", "handle"),
     ],
-    "priority": -20,  # run after error_snapshot (-10)
+    "priority": -20,  # run after the other after_llm_call handlers
     "name": "fallback_provider",
     "description": "Primary API failure auto-fallback to backup providers",
 }
-
-
-def _is_retryable(status_code: int | None, error: str | None = None) -> bool:
-    """Check if the error is worth retrying on a different provider.
-
-    Covers both HTTP-level errors (429/5xx) and upstream provider errors
-    that arrive as ok=False with HTTP 200 (e.g. content_filter, safety
-    blocks, rate limits, empty responses via SSE error objects).
-    """
-    # Any response marked ok=False that reaches us is worth retrying,
-    # unless it's a definitive client error (4xx other than 429).
-    if status_code is None:
-        return True  # unknown / connection-level error
-    if status_code in _RETRYABLE_STATUS_CODES:
-        return True
-    # HTTP 200 but ok=False → upstream signaled error through body/SSE
-    # (content_filter, safety block, quota via SSE error object, etc.)
-    if status_code == 200 and error:
-        return True
-    # 4xx (except 429 and certain content moderation 403s) are client errors — don't retry
-    # 403 can be either a true auth rejection or a content moderation refusal (safeguards).
-    # Content moderation refusals are worth retrying on a different provider (e.g., Claude
-    # cyber safeguard → fallback to DeepSeek); auth rejections are not.
-    _CONTENT_MODERATION_KEYWORDS = {
-        'safeguard', 'content_filter', 'refused', 'safety', 'cyber',
-        'not allowed', 'community guidelines', 'moderation',
-    }
-    # Each fallback is its own channel (address + key + model): a rejected key,
-    # exhausted balance or a model this gateway route lacks says nothing about the next one.
-    if status_code in (401, 402, 404):
-        return True
-    if status_code == 403 and error:
-        err_lower = error.lower()
-        if any(kw in err_lower for kw in _CONTENT_MODERATION_KEYWORDS):
-            return True  # content moderation → retryable on different provider
-        return False  # auth/permissions rejection → don't retry
-    if 400 <= status_code < 500:
-        return False
-    return True  # anything else (1xx, 3xx, unknown) → try fallback
 
 
 def _messages_have_images(messages: list[dict[str, Any]]) -> bool:
@@ -83,43 +46,21 @@ def _messages_have_images(messages: list[dict[str, Any]]) -> bool:
     )
 
 
-def _create_fallback_provider(
-    *,
-    provider_type: str,
-    base_url: str,
-    api_key: str,
-    model: str,
-    http: Any,
-    provider_options: dict[str, Any] | None = None,
-) -> Any | None:
-    """Instantiate a provider by type string using ProviderRegistry.
+def _fallback_provider(ch: chn.Channel, model: str, *, runtime_cfg: dict[str, Any],
+                       node: Any, rctx: Any, llm_http: Any) -> Any:
+    """备用渠道的 provider：与任务推理、渠道测试走同一条构造路径（engine.model），
+    因此 runtime.yaml 的全局 options 与节点 provider_options 也作用到备用渠道。
 
-    Supports any provider registered in providers/__init__.py — no hardcoding.
+    渠道未配模型时沿用原模型，冷却 scope 随实际模型。Raises chn.ChannelError（类型未注册）。
     """
-    try:
-        from providers import registry
-        provider_cls = registry.get(provider_type)
-        if provider_cls is None:
-            logger.warning("fallback_provider: unknown provider type '%s' (available: %s)",
-                           provider_type, registry.list())
-            return None
-        # Build kwargs — different providers accept different params
-        # Share the engine-managed HTTP client; do not allocate an unclosed
-        # client for every replacement. Provider constructors differ slightly.
-        kwargs: dict[str, Any] = {
-            "model": model,
-            "api_key": api_key,
-            "base_url": base_url,
-            "http": http,
-            "provider_options": provider_options or {},
-        }
-        params = inspect.signature(provider_cls).parameters
-        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            kwargs = {k: v for k, v in kwargs.items() if k in params}
-        return provider_cls(**kwargs)
-    except Exception as exc:
-        logger.warning("fallback_provider: failed to create %s provider: %s", provider_type, exc)
-        return None
+    rp = replace(channel_provider(ch), model=model, cooldown_scope=cooldown_scope(ch.id, model))
+    po = provider_options_for(runtime_cfg, rp, getattr(node, "provider_options", None))
+    # 粘性会话按本次请求所属会话定位，与原渠道一致。
+    sticky_sid = (getattr(rctx, "sticky_session_id", "") or getattr(rctx, "parent_session_id", "")
+                  or getattr(rctx, "session_id", ""))
+    if sticky_sid:
+        po.setdefault("_sticky_session_id", sticky_sid)
+    return create_provider(rp, llm_http=llm_http, provider_options=po)
 
 
 class FallbackProviderHandler:
@@ -134,11 +75,11 @@ class FallbackProviderHandler:
             return None  # success or no response, don't intervene
 
         status_code = getattr(resp, "status_code", None)
-        original_error = getattr(resp, "error", None) or ""
-        if not _is_retryable(status_code, original_error):
+        failure = classify(resp)
+        if failure is None or not failure.try_next:
             logger.debug(
-                "fallback_provider: skipping non-retryable error (status=%s)",
-                status_code,
+                "fallback_provider: not taking over %s failure (status=%s)",
+                failure.kind if failure else "no", status_code,
             )
             return None
 
@@ -151,6 +92,7 @@ class FallbackProviderHandler:
         fallbacks_raw = chn.fallback_channels(chn.load_config(workspace_root), chn.MAIN, root=workspace_root)
         if not fallbacks_raw:
             return None
+        runtime_cfg = load_runtime_config(workspace_root)
 
         original_error = getattr(resp, "error", "unknown")
         messages = ctx.messages
@@ -183,7 +125,6 @@ class FallbackProviderHandler:
             fb_base_url = fb_ch.base_url
             fb_api_key = fb_ch.api_key
             fb_model = fb_ch.model or original_model
-            fb_options = {k: v for k, v in fb_ch.options.items() if k != "sticky_session"}
 
             _same_provider = fb_ch.id == getattr(original_provider, "channel_id", "")
             if (
@@ -205,32 +146,11 @@ class FallbackProviderHandler:
                 continue
 
             try:
-                from engine.model import wrap_http_with_sticky_session
-                _fb_sticky_sid = (
-                    getattr(rctx, "sticky_session_id", "")
-                    or getattr(rctx, "parent_session_id", "")
-                    or getattr(rctx, "session_id", "")
-                )
-                _fb_http = wrap_http_with_sticky_session(
-                    rctx.llm_http,
-                    fb_ch.options.get("sticky_session"),
-                    _fb_sticky_sid,
-                )
-                fb_provider = _create_fallback_provider(
-                    provider_type=fb_provider_type,
-                    base_url=fb_base_url,
-                    api_key=fb_api_key,
-                    model=fb_model,
-                    http=_fb_http,
-                    provider_options=fb_options,
-                )
-                if fb_provider is not None:
-                    fb_provider.channel_id = fb_ch.id
-                if fb_provider is None:
-                    logger.warning(
-                        "fallback_provider: skipping fallback[%d] — unsupported provider type '%s'",
-                        i, fb_provider_type,
-                    )
+                try:
+                    fb_provider = _fallback_provider(fb_ch, fb_model, runtime_cfg=runtime_cfg,
+                                                     node=ctx.node, rctx=rctx, llm_http=rctx.llm_http)
+                except chn.ChannelError as exc:
+                    logger.warning("fallback_provider: skipping fallback[%d] — %s", i, exc)
                     continue
 
                 logger.info(
@@ -247,7 +167,7 @@ class FallbackProviderHandler:
                 )
                 attempt = {"provider": fb_provider_type, "channel": fb_ch.id, "model": fb_model, "index": i}
                 t0 = time.monotonic()
-                new_resp = await call_provider(fb_provider)
+                new_resp = await call_provider(fb_provider, reason="fallback")
                 if isinstance(new_resp, TaskAction):
                     return hook_result(action=new_resp)
                 if new_resp is None:

@@ -51,6 +51,33 @@ DEFAULT_RUNTIME_CONFIG: dict[str, Any] = {
             "initial_delay_sec": 1.0,
             "max_delay_sec": 30.0,
             "backoff_multiplier": 2.0,
+            # Longest same-channel wait (backoff or retry-after); beyond it the fallback chain takes over.
+            "max_wait_sec": 60.0,
+        },
+        # Daily-quota / billing failures cool the channel (channel id + model) down
+        # for every worker; retry-after wins, bounded by min_sec / max_sec.
+        # Per-attempt limits (engine.inference.call_deadline), 0 = off. Streaming:
+        # no model output yet / output stopped; non-streaming: the whole call.
+        "llm": {
+            "first_output_timeout_sec": 180.0,
+            "stream_stall_timeout_sec": 120.0,
+            "chat_response_timeout_sec": 300.0,
+        },
+        # engine.llm_audit: one JSON record per provider attempt in data/llm_audits/.
+        # mode: off | errors (failed attempts only) | all.
+        "audit": {
+            "mode": "errors",
+            "max_field_chars": 20000,
+            "max_record_kb": 512,
+            "max_total_mb": 200,
+            "max_age_hours": 72,
+            "max_files_per_day": 2000,
+        },
+        "cooldown": {
+            "enabled": True,
+            "default_sec": 900.0,
+            "min_sec": 60.0,
+            "max_sec": 86400.0,
         },
         "model": "",
     },

@@ -274,6 +274,22 @@ export function isLogOnlyEvent(type: string): boolean {
     || type === 'snip_compact';
 }
 
+// llm_request_aborted 的作废原因 → 用户可读说明。截止类型来自后端 call_deadline.py；
+// 其余是 after_llm_call 替换响应时 call_provider 的 reason（宿主作废被替换的请求）。
+const ABORT_REASON_LABELS: Record<string, string> = {
+  first_output: '首个输出超时',
+  stall: '输出停滞超时',
+  total: '整体超时',
+  reply_quality: '回复未通过检查，已重新生成',
+  fallback: '原渠道失败，已改用备用渠道',
+  replaced: '已被替换',
+  preempt: '回复发出前收到新消息，已合并重新生成',
+};
+
+export function describeAbortReason(reason: string): string {
+  return ABORT_REASON_LABELS[reason] || (reason ? `已作废（${reason}）` : '已作废');
+}
+
 export function summarizeEvent(event: SupervisorEvent): string | undefined {
   const payload = getPayload(event);
 

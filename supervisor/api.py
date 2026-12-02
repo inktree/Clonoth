@@ -52,6 +52,7 @@ from .types import (
     MimoAudioConfigUpdateIn,
     MainModelIn,
     ChannelModelsIn,
+    ChannelTestIn,
     ChannelRefUpdateIn,
     ChannelUpdateIn,
     FallbacksUpdateIn,
@@ -254,6 +255,21 @@ def _path_matches_template(path: str, template: str) -> bool:
         else:
             return False
     return i == len(ps)
+
+
+async def check_channel(channel_id: str, body: ChannelTestIn | None = None, *, cs: Any) -> dict[str, Any]:
+    """用已保存的渠道（可换模型）发一次极小的真实请求，返回是否可用（engine.channel_probe）。"""
+    import dataclasses
+    from clonoth_runtime import load_runtime_config
+    from engine.channel_probe import probe_channel
+    try:
+        ch = cs.get_channel_secret(channel_id)
+        model = (body.model if body else "").strip()
+        if model:
+            ch = dataclasses.replace(ch, model=model)
+        return await probe_channel(ch, runtime_cfg=load_runtime_config(cs.root))
+    except ValueError as e:  # unknown channel / no model / no key / unregistered type
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 def create_app(
@@ -464,6 +480,11 @@ def create_app(
         out = _config_call(app.state.config_store.upsert_channel, channel_id, **body.model_dump())
         _log_channel_change(f"upsert {channel_id}")
         return _channels_out(out)
+
+    @app.post("/v1/config/channels/{channel_id}/test")
+    async def test_channel(channel_id: str, request: Request, body: ChannelTestIn | None = None) -> dict[str, Any]:
+        verify_admin_token(request)
+        return await check_channel(channel_id, body, cs=app.state.config_store)
 
     @app.delete("/v1/config/channels/{channel_id}")
     async def delete_channel(channel_id: str, request: Request) -> dict[str, Any]:
