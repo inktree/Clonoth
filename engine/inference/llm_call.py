@@ -78,7 +78,7 @@ def _has_resource_limit_marker(error: str | None) -> bool:
     return any(marker in err for marker in _RESOURCE_LIMIT_ERROR_MARKERS)
 
 
-# [fix 2026-05-28] Why: some upstream providers (e.g. zoaholic proxies) return
+# [fix 2026-05-28] Why: some upstream providers (e.g. relay proxies) return
 # HTTP 200 but embed server-side errors (429, 503, overloaded, capacity) inside
 # the SSE stream body. The provider parser sets ok=False but keeps status_code=200.
 # How: define explicit transient server-error markers that indicate recoverable
