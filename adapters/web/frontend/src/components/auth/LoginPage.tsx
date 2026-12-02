@@ -3,10 +3,11 @@
 import { useEffect, useState } from 'react';
 
 import {
-  checkAdminAuth, getAppConfig, getAuthStatus, getNodes, getProviders,
+  checkAdminAuth, getAppConfig, getAuthStatus, getChannels, getNodes,
   loginWithCredentials, setupAuth, type AuthStatus,
 } from '../../api/supervisorClient';
 import { useSettingsStore } from '../../store/settingsStore';
+import { entryNodes } from '../../utils/entryNodes';
 import { Button } from '../common';
 
 type LoginMode = 'loading' | 'setup' | 'jwt' | 'token';
@@ -14,7 +15,7 @@ type LoginMode = 'loading' | 'setup' | 'jwt' | 'token';
 export const LoginPage = () => {
   const {
     adminToken, setAdminToken, setAuthenticated, setAvailableNodes,
-    setEntryNodeId, setNeedsSetup, setGlobalConfig,
+    setEntryNodeId, setNeedsSetup, setChannelConfig,
   } = useSettingsStore();
 
   const [mode, setMode] = useState<LoginMode>('loading');
@@ -35,10 +36,13 @@ export const LoginPage = () => {
       const nodes = await getNodes(token);
       const aiNodes = nodes.filter((n: any) => n.type === 'ai' && !n.id.startsWith('system.'));
       setAvailableNodes(aiNodes);
+      // 默认入口只从入口节点里选：按字母序第一个 AI 节点可能是被委派的子节点
+      // （如 bootstrap.cmd_reviewer，会把聊天内容当 shell 命令执行）。
+      const entries = entryNodes(aiNodes);
       const savedNode = localStorage.getItem('clonoth_entry_node') || '';
-      const savedNodeValid = aiNodes.some((n: any) => n.id === savedNode);
-      if ((!savedNode || !savedNodeValid) && aiNodes.length > 0) {
-        setEntryNodeId(aiNodes[0].id);
+      const savedNodeValid = entries.some((n) => n.id === savedNode);
+      if (!savedNodeValid) {
+        setEntryNodeId(entries[0]?.id || '');
       }
     } catch { /* ignore */ }
   };
@@ -46,13 +50,9 @@ export const LoginPage = () => {
   const checkSetupNeeded = async (token: string) => {
     try {
       const config = await getAppConfig();
-      setGlobalConfig(
-        config.openai?.model || '',
-        config.openai?.base_url || '',
-        config.provider_models || {},
-      );
-      const providers = await getProviders(token);
-      const anyKeyPresent = Object.values(providers.providers).some(p => p.api_key_present);
+      setChannelConfig(config.channels || []);
+      const { channels } = await getChannels(token);
+      const anyKeyPresent = channels.some(c => c.api_key_present);
       if (!anyKeyPresent) {
         setNeedsSetup(true);
       }
@@ -162,12 +162,12 @@ export const LoginPage = () => {
             </div>
           </div>
 
-          {error && <p className="mt-3 text-xs text-red-500">{error}</p>}
+          {error && <p className="mt-3 text-xs text-[var(--duties-danger)]">{error}</p>}
 
           {/* Setup mode */}
           {mode === 'setup' && (
             <div className="mt-4 space-y-2">
-              <p className="text-xs text-amber-400 mb-2">首次使用，请创建管理账号</p>
+              <p className="text-xs text-[var(--duties-warning)] mb-2">首次使用，请创建管理账号</p>
               <input
                 autoFocus
                 className="w-full border border-[var(--duties-border)] bg-transparent px-3 py-2 font-mono text-sm text-[var(--duties-text)] outline-none focus:border-[var(--duties-text)]"

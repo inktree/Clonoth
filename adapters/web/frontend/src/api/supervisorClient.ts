@@ -1,7 +1,8 @@
 // [2026-05-16] Real Supervisor API client — zero mock.
 import type { NodeDef, SupervisorEvent } from '../types';
-
-const API = '/v1';
+import { API, LONG_TIMEOUT_MS, fetchWithDeadline, type DeadlineInit } from './core';
+import { postWithRetry, takeWebReceipt, type RoutedConversation } from './webDeliveryReceipt';
+import { EventChunkAssembler, type EventChunkFrame } from './wsChunks';
 
 export type UsageRange = 'today' | '7d' | '30d' | 'all';
 
@@ -130,24 +131,185 @@ export async function updateModelPricing(
   })).json();
 }
 
+// ── Monitor（消息全链路与配置变更，后端从事件日志等现有数据源投影，supervisor/monitor.py）──
+
+export type FlowStatus = 'replied' | 'failed' | 'dead_letter' | 'running' | 'cancelled' | 'no_reply';
+/** not_applicable：该会话所在渠道没有投递回执机制（如 cli）。 */
+export type DeliveryOutcome = 'sent' | 'retry' | 'dead_letter' | 'unknown' | 'not_applicable';
+
+export interface MonitorFlowSummary {
+  inbound_seq: number;
+  ts: string;
+  session_id: string;
+  channel: string | null;
+  conversation_key: string | null;
+  /** 用户原话（适配器的 display_text，缺省为 text），截断。 */
+  text: string;
+  /** 该链路最后一条出站的文本摘要。 */
+  reply: string;
+  status: FlowStatus;
+  delivery: DeliveryOutcome | null;
+  /** false：单次读取量到上限仍未读到该链路的全部后续事件，status/delivery 可能已变化。 */
+  complete: boolean;
+  duration_ms: number | null;
+  tasks: number;
+  outbounds: number;
+}
+
+export interface MonitorTask {
+  task_id: string;
+  node_id: string | null;
+  kind: string | null;
+  status: string;
+  caller_task_id: string | null;
+  depth: number;
+  created_at: string | null;
+  updated_at: string | null;
+  duration_ms: number | null;
+  error: string;
+}
+
+export interface MonitorLlmCall {
+  ts: string | null;
+  ok: boolean;
+  task_id: string | null;
+  llm_request_id: string | null;
+  node_id: string | null;
+  provider?: string | null;
+  model?: string | null;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  cached_prompt_tokens?: number;
+  elapsed_ms?: number;
+  attempt?: number | null;
+  status_code?: number | null;
+  failure_kind?: string | null;
+  delay_sec?: number | null;
+  error?: string | null;
+  /** 有审计记录时为读取链接（用 getLlmAudit 按 llm_request_id 取）。 */
+  audit: string | null;
+}
+
+export interface MonitorReceipt {
+  seq: number;
+  ts: string;
+  outcome: DeliveryOutcome;
+  ambiguous: boolean;
+  attempt: number | null;
+  replay_generation: number | null;
+  error: string;
+}
+
+export interface MonitorOutbound {
+  seq: number;
+  ts: string;
+  task_id: string | null;
+  node_id: string | null;
+  llm_request_id: string | null;
+  text: string;
+  attachments: number;
+  delivery: DeliveryOutcome;
+  receipts: MonitorReceipt[];
+}
+
+export interface MonitorTimelineItem {
+  ts: string | null;
+  kind: 'inbound' | 'task' | 'llm' | 'llm_retry' | 'outbound' | 'receipt';
+  seq?: number;
+  task_id?: string;
+  status?: string;
+  llm_request_id?: string | null;
+  outcome?: DeliveryOutcome;
+}
+
+export interface MonitorFlow {
+  /** text 为用户原话（完整）；context_text 为模型收到的完整文本（适配器拼了上下文时才有）。 */
+  inbound: { seq: number; ts: string; session_id: string; channel: string | null; conversation_key: string | null; text: string; context_text?: string; attachments: number };
+  status: FlowStatus;
+  delivery: DeliveryOutcome | null;
+  /** false：详情读取到上限仍未读到全部后续事件。 */
+  complete: boolean;
+  duration_ms: number | null;
+  tasks: MonitorTask[];
+  llm_calls: MonitorLlmCall[];
+  outbounds: MonitorOutbound[];
+  timeline: MonitorTimelineItem[];
+}
+
+export interface ConfigKeyChange {
+  key: string;
+  op?: 'add' | 'remove';
+  /** 键名像密钥：只记“已修改”，不带值。 */
+  secret?: boolean;
+  old?: unknown;
+  new?: unknown;
+}
+
+export interface ConfigFileChange {
+  file: string;
+  op: 'create' | 'update' | 'delete';
+  changes?: ConfigKeyChange[];
+  changed_keys?: number;
+  lines_added?: number;
+  lines_removed?: number;
+  sha12?: string;
+}
+
+export interface ConfigChange {
+  seq: number;
+  ts: string;
+  actor: string;
+  method: string;
+  path: string;
+  files: ConfigFileChange[];
+}
+
+export interface MonitorPage<T> {
+  items: T[];
+  /** 续读游标（作为下一页的 before_seq）；null 表示已读到最早的轮转文件。 */
+  next_before_seq: number | null;
+}
+
+function pageQuery(limit: number, beforeSeq?: number): string {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (beforeSeq) params.set('before_seq', String(beforeSeq));
+  return params.toString();
+}
+
+export async function getMonitorFlows(beforeSeq?: number, limit = 20): Promise<MonitorPage<MonitorFlowSummary>> {
+  return (await apiFetch(`/admin/monitor/flows?${pageQuery(limit, beforeSeq)}`)).json();
+}
+
+export async function getMonitorFlow(inboundSeq: number): Promise<MonitorFlow> {
+  return (await apiFetch(`/admin/monitor/flows/${inboundSeq}`)).json();
+}
+
+export async function getLlmAudit(requestId: string): Promise<unknown> {
+  return (await apiFetch(`/admin/monitor/llm-audits/${encodeURIComponent(requestId)}`)).json();
+}
+
+export async function getConfigChanges(beforeSeq?: number, limit = 50): Promise<MonitorPage<ConfigChange>> {
+  return (await apiFetch(`/admin/config/changes?${pageQuery(limit, beforeSeq)}`)).json();
+}
+
 // ── Helper ──
 
 /**
  * Low-level fetch with auto-injected auth and API prefix.
  * Does NOT throw on !ok — callers decide how to handle errors.
  */
-function _fetch(path: string, init?: RequestInit): Promise<Response> {
+function _fetch(path: string, init?: DeadlineInit): Promise<Response> {
   const token = getStoredAdminToken();
   if (token) {
     const merged = { ...init };
     merged.headers = { ...authHeaders(token), ...(merged.headers || {}) };
     init = merged;
   }
-  return fetch(`${API}${path}`, init);
+  return fetchWithDeadline(`${API}${path}`, init);
 }
 
 /** Authenticated fetch that throws on non-ok responses. */
-async function apiFetch(path: string, init?: RequestInit): Promise<Response> {
+async function apiFetch(path: string, init?: DeadlineInit): Promise<Response> {
   const resp = await _fetch(path, init);
   if (!resp.ok) {
     let detail = '';
@@ -225,7 +387,7 @@ export async function uploadAttachment(
   form.append('file', file);
   const resp = await _fetch(
     `/attachments/upload?conversation_key=${encodeURIComponent(conversationKey)}`,
-    { method: 'POST', body: form },
+    { method: 'POST', body: form, timeoutMs: LONG_TIMEOUT_MS },
   );
   if (!resp.ok) {
     let detail = '';
@@ -238,7 +400,7 @@ export async function uploadAttachment(
 export async function transcribeAudio(file: File | Blob, filename = 'recording.webm'): Promise<{ text: string; raw?: unknown }> {
   const form = new FormData();
   form.append('file', file, filename);
-  const resp = await fetch(`${API}/audio/transcribe`, { method: 'POST', headers: authHeaders(), body: form });
+  const resp = await fetchWithDeadline(`${API}/audio/transcribe`, { method: 'POST', headers: authHeaders(), body: form, timeoutMs: LONG_TIMEOUT_MS });
   if (!resp.ok) {
     let detail = '';
     try { const j = await resp.json(); detail = j.detail || ''; } catch { /* ignore */ }
@@ -251,16 +413,37 @@ export async function synthesizeSpeech(params: {
   text: string;
   conversation_key?: string;
   voice?: string;
-  preset?: string;
-  backend?: 'mimo' | 'ryza_onnx';
-  model?: string;
-  response_format?: string;
+  instruction?: string;
+  backend?: string;
+  format?: string;
 }): Promise<{ ok: boolean; attachment: UploadedAttachment; attachments: UploadedAttachment[] }> {
   const resp = await apiFetch('/audio/synthesize', {
+    timeoutMs: LONG_TIMEOUT_MS,
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
   });
+  return resp.json();
+}
+
+export interface TtsBackendInfo {
+  name: string;
+  max_chars: number;
+  formats: string[];
+  /** Empty = any voice name is accepted (e.g. mimo). */
+  voices: string[];
+  default_voice: string;
+  default_format: string;
+  instruction_max: number;
+}
+
+export interface TtsBackendsResponse {
+  default: string;
+  backends: TtsBackendInfo[];
+}
+
+export async function getTtsBackends(): Promise<TtsBackendsResponse> {
+  const resp = await apiFetch('/audio/tts/backends');
   return resp.json();
 }
 
@@ -310,12 +493,27 @@ export async function postInbound(params: {
 let _globalWs: WebSocket | null = null;
 let _globalWsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let _globalWsReconnectDelay = 1000;
+// 补发游标：已收到的最大 seq。重连首帧带上它，服务端补发断线期间的事件（replayed:true），
+// 按实时事件同一条路径交给 onEvent。补发不了的情况统一走 onResync：历史已过期、还没有游标时
+// 不带参数（调用方重新拉取会话列表与当前会话）；单个事件超过分片上限时带上它所属的 session_id
+// （可能为空，即无法判断归属），调用方只补拉那个会话。
+let _globalWsLastSeq = 0;
+let _globalWsNeedsResync = false;
+
+function closeGlobalSocket(): void {
+  if (_globalWsReconnectTimer) { clearTimeout(_globalWsReconnectTimer); _globalWsReconnectTimer = null; }
+  if (_globalWs) {
+    _globalWs.onclose = null;
+    _globalWs.close();
+    _globalWs = null;
+  }
+}
 
 export function connectGlobalWS(
-  lastSeq: number,
   onEvent: (event: SupervisorEvent) => void,
   onOpen?: () => void,
   onDisconnect?: () => void,
+  onResync?: (tooLarge?: { sessionId: string }) => void,
 ): void {
   // [2026-06-03] Why: loadStartup and sendMessage can both request realtime setup.
   // How: do not open a second socket while one is CONNECTING or OPEN. Purpose:
@@ -325,28 +523,49 @@ export function connectGlobalWS(
     return;
   }
 
-  disconnectGlobalWS();
+  closeGlobalSocket();
 
   const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const _wsToken = getStoredAdminToken();
   const wsUrl = `${wsProtocol}//${window.location.host}/v1/ws${_wsToken ? `?token=${encodeURIComponent(_wsToken)}` : ''}`;
   const ws = new WebSocket(wsUrl);
   _globalWs = ws;
+  const chunks = new EventChunkAssembler();
 
   ws.onopen = () => {
-    // [2026-06-03] Why: /v1/ws uses a global sequence cursor, unlike the old
-    // per-session endpoint. How: send the latest known EventLog seq across all
-    // sessions once the socket opens. Purpose: reconnect catch-up covers every
-    // session without session event polling.
     _globalWsReconnectDelay = 1000;
-    ws.send(JSON.stringify({ last_seq: Math.max(0, lastSeq || 0) }));
+    ws.send(JSON.stringify({ last_seq: _globalWsLastSeq }));
     onOpen?.();
+    if (_globalWsNeedsResync) {
+      _globalWsNeedsResync = false;
+      onResync?.();
+    }
   };
 
   ws.onmessage = (msgEvent) => {
     try {
-      const data = JSON.parse(msgEvent.data);
+      let data = JSON.parse(msgEvent.data);
+      if (data?.type === 'event_chunk') {
+        data = chunks.add(data as EventChunkFrame);
+        if (!data) return;
+      }
       if (data.type === 'ping') return;
+      if (data.type === 'stream_gap') {
+        // 服务端随后以 4010 关闭。积压溢出：保留游标，重连后补发找回；历史已过期：
+        // 游标对齐服务端当前 seq（可能比游标小），重连后重新拉取。
+        if (data.reason === 'history_expired') {
+          _globalWsLastSeq = Math.max(0, Number(data.latest_seq) || 0);
+          _globalWsNeedsResync = true;
+        }
+        return;
+      }
+      const seq = Number(data.seq) || 0;
+      if (seq > _globalWsLastSeq) _globalWsLastSeq = seq;
+      if (data.type === 'event_too_large') {
+        // 单事件超过分片上限不下发正文：游标已前移，正文靠重新拉取它所属的会话拿回。
+        onResync?.({ sessionId: String(data.session_id || '') });
+        return;
+      }
       onEvent(data as SupervisorEvent);
     } catch {
       // [2026-06-03] Why: the global stream is append-only and should tolerate
@@ -357,6 +576,8 @@ export function connectGlobalWS(
 
   ws.onclose = () => {
     if (_globalWs === ws) _globalWs = null;
+    // 还没有游标就断线：服务端无从补发，重连后重新拉取。
+    if (_globalWsLastSeq === 0) _globalWsNeedsResync = true;
     onDisconnect?.();
     // [2026-06-03] Reconnect is handled by the store's onDisconnect callback
     // (startGlobalWebSocket). The transport layer only tracks backoff delay.
@@ -371,42 +592,22 @@ export function connectGlobalWS(
   };
 }
 
+/** Web 渠道回执（见 webDeliveryReceipt.ts）：store 把实时 outbound_message 路由进会话后调用；临时性失败有限重试，不影响页面。 */
+export function reportWebDelivery(event: SupervisorEvent, conversation: RoutedConversation): void {
+  const receipt = takeWebReceipt(event, conversation);
+  if (!receipt) return;
+  void postWithRetry(receipt, (r) => _fetch(`/sessions/${encodeURIComponent(r.sessionId)}/events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ type: 'delivery_receipt', payload: r.payload }),
+  }));
+}
+
 export function disconnectGlobalWS(): void {
-  // [2026-06-03] Why: resetState and tests still need an explicit cleanup point.
-  // How: clear the pending reconnect marker and close only the global socket.
-  // Purpose: ordinary task completion never calls this, but full teardown remains safe.
-  if (_globalWsReconnectTimer) { clearTimeout(_globalWsReconnectTimer); _globalWsReconnectTimer = null; }
-  if (_globalWs) {
-    _globalWs.onclose = null;
-    _globalWs.close();
-    _globalWs = null;
-  }
-}
-
-export function connectSessionWS(
-  sessionId: string,
-  lastSeq: number,
-  onEvent: (event: SupervisorEvent) => void,
-  onOpen?: () => void,
-  onDisconnect?: () => void,
-): void {
-  // [2026-06-03] Compatibility wrapper. Why: the legacy chatStore still imports the
-  // old per-session helper. How: route it through the global WebSocket and filter by
-  // session id at the client boundary. Purpose: avoid keeping two WebSocket designs
-  // while chatStore has moved to all-session realtime delivery.
-  connectGlobalWS(
-    lastSeq,
-    (event) => { if (event.session_id === sessionId) onEvent(event); },
-    onOpen,
-    onDisconnect,
-  );
-}
-
-export function disconnectSessionWS(): void {
-  // [2026-06-03] Compatibility wrapper. Why: existing legacy call sites still call
-  // disconnectSessionWS during teardown. How: delegate to the global cleanup helper.
-  // Purpose: reset paths remain functional without reintroducing per-session sockets.
-  disconnectGlobalWS();
+  // 完整拆除（resetState 等）：关闭连接并丢弃补发游标，下次连接从实时开始。
+  closeGlobalSocket();
+  _globalWsLastSeq = 0;
+  _globalWsNeedsResync = false;
 }
 
 // ── Health ──
@@ -420,7 +621,8 @@ export interface HealthState {
 }
 
 export async function checkHealth(): Promise<HealthState> {
-  const resp = await apiFetch('/health');
+  // 健康检查每 10 秒轮询一次：上限短于轮询间隔，避免慢响应叠出并发请求。
+  const resp = await apiFetch('/health', { timeoutMs: 8_000 });
   return resp.json();
 }
 
@@ -471,7 +673,9 @@ export interface ActiveTask {
 export interface AdminNode extends NodeDef {
   tool_access?: unknown;
   skills?: unknown;
-  source?: 'system' | 'user';
+  /** plugin：由内置/第三方插件声明（PLUGIN_META.nodes），plugin 为声明者；user：config/nodes/ 下的文件。 */
+  source?: 'plugin' | 'user';
+  plugin?: string;
 }
 
 export interface AdminTool {
@@ -582,7 +786,7 @@ export interface AuthStatus {
 
 export async function getAuthStatus(): Promise<AuthStatus> {
   try {
-    const resp = await fetch(`${API}/admin/auth/status`);
+    const resp = await fetchWithDeadline(`${API}/admin/auth/status`);
     if (!resp.ok) return { mode: 'token', setup_completed: false, jwt_available: false };
     return resp.json();
   } catch {
@@ -592,7 +796,7 @@ export async function getAuthStatus(): Promise<AuthStatus> {
 
 export async function checkAdminAuth(token: string): Promise<boolean> {
   try {
-    const resp = await fetch(`${API}/admin/auth/check`, { headers: authHeaders(token) });
+    const resp = await fetchWithDeadline(`${API}/admin/auth/check`, { headers: authHeaders(token) });
     return resp.ok;
   } catch {
     return false;
@@ -603,7 +807,7 @@ export async function loginWithCredentials(
   username: string, password: string,
 ): Promise<{ ok: boolean; token?: string; error?: string }> {
   try {
-    const resp = await fetch(`${API}/admin/auth/login`, {
+    const resp = await fetchWithDeadline(`${API}/admin/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, password }),
@@ -623,7 +827,7 @@ export async function setupAuth(
   username: string, password: string,
 ): Promise<{ ok: boolean; token?: string; error?: string }> {
   try {
-    const resp = await fetch(`${API}/admin/auth/setup`, {
+    const resp = await fetchWithDeadline(`${API}/admin/auth/setup`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, password }),
@@ -654,52 +858,55 @@ export function updateConfigRaw(token: string, yaml: string): Promise<any> {
   return writeRawConfig('/admin/config/config/raw', token, yaml);
 }
 
-// ── Multi-provider config ──
+// ── Channels (data/config.yaml channels / fallbacks / node_models) ──
 
-export interface ProviderConfigPublic {
+export interface ChannelPublic {
+  id: string;
+  name: string;
+  type: string;
   base_url: string;
+  base_url_resolved: string;
   model: string;
   api_key_present: boolean;
   api_key_redacted: string;
   vision: boolean;
+  /** Non-empty when the address format does not fit the chosen type. */
+  type_hint: string;
+  /** main / vision / compact / summary / memory / image / image_gpt / fallback / other */
+  role: string;
+  /** false = the role is switched off (settings kept). */
+  enabled: boolean;
 }
 
-export interface FallbackEntryPublic {
-  provider: string;
+export interface ChannelRef {
+  channel: string;
   model: string;
-  base_url: string;
-  api_key_present: boolean;
-  api_key_redacted: string;
-  vision: boolean;
 }
 
-export interface FallbackEntryUpdate {
-  provider: string;
-  model: string;
-  base_url: string;
-  api_key: string;
-  clear_api_key?: boolean;
-  source_index: number | null;
-}
-
-export interface ProvidersResponse {
-  active_provider: string;
-  providers: Record<string, ProviderConfigPublic>;
-  fallbacks: FallbackEntryPublic[];
+export interface ChannelsResponse {
+  channels: ChannelPublic[];
+  /** Role (main / image / image_gpt) -> its fallback channel ids in order. */
+  fallbacks: Record<string, string[]>;
+  /** Role channel id -> label. */
+  roles: Record<string, string>;
+  node_models: Record<string, ChannelRef>;
   model_capabilities: Record<string, { vision?: boolean }>;
   registered: string[];
 }
 
-export interface SystemModelPublic {
-  slot: string;
-  provider: string;
-  model: string;
-  base_url: string;
-  api_key_present: boolean;
-  api_key_redacted: string;
+export interface ChannelUpdate {
+  name?: string;
+  type?: string;
+  base_url?: string;
+  api_key?: string;
+  model?: string;
+  enabled?: boolean;
+  clear_api_key?: boolean;
+  /** For a new channel without a key: copy the key of this channel. */
+  copy_key_from?: string;
 }
 
-export interface MimoAudioConfigPublic {
+export interface AudioMimoConfig {
   base_url: string;
   api_key_present: boolean;
   api_key: string;
@@ -714,27 +921,37 @@ export interface MimoAudioConfigPublic {
   ffmpeg_path: string;
 }
 
-export type MimoAudioConfigUpdate = Partial<{
-  base_url: string;
-  api_key: string;
-  asr_path: string;
-  asr_model: string;
-  asr_language: string;
-  tts_path: string;
-  tts_model: string;
-  tts_voice: string;
-  tts_format: string;
-  timeout: string;
-  ffmpeg_path: string;
-}>;
+export interface AudioRyzaOnnxConfig {
+  package_dir: string;
+  device: string;
+  default_voice: string;
+  seed: number;
+  idle_unload_sec: number;
+  validate_hashes: boolean;
+}
 
-export async function getMimoAudioConfig(token: string): Promise<MimoAudioConfigPublic> {
-  const resp = await apiFetch('/config/mimo-audio', { headers: authHeaders(token) });
+/** data/config.yaml `audio` block; an unconfigured backend is null. */
+export interface AudioConfigPublic {
+  default: string;
+  mimo: AudioMimoConfig | null;
+  ryza_onnx: AudioRyzaOnnxConfig | null;
+}
+
+export interface AudioConfigUpdate {
+  default?: string;
+  mimo?: Partial<Omit<AudioMimoConfig, 'api_key_present'>>;
+  ryza_onnx?: Partial<AudioRyzaOnnxConfig>;
+  /** Backends to remove from the audio block. */
+  remove?: string[];
+}
+
+export async function getAudioConfig(token: string): Promise<AudioConfigPublic> {
+  const resp = await apiFetch('/config/audio', { headers: authHeaders(token) });
   return resp.json();
 }
 
-export async function updateMimoAudioConfig(token: string, data: MimoAudioConfigUpdate): Promise<MimoAudioConfigPublic> {
-  const resp = await apiFetch('/config/mimo-audio', {
+export async function updateAudioConfig(token: string, data: AudioConfigUpdate): Promise<AudioConfigPublic> {
+  const resp = await apiFetch('/config/audio', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
     body: JSON.stringify(data),
@@ -742,77 +959,70 @@ export async function updateMimoAudioConfig(token: string, data: MimoAudioConfig
   return resp.json();
 }
 
-export async function getProviders(token: string): Promise<ProvidersResponse> {
-  const resp = await apiFetch('/config/providers', { headers: authHeaders(token) });
+const jsonInit = (token: string, method: string, body?: unknown): RequestInit => ({
+  method,
+  headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+  ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+});
+
+export async function getChannels(token: string): Promise<ChannelsResponse> {
+  const resp = await apiFetch('/config/channels', { headers: authHeaders(token) });
   return resp.json();
 }
 
-export async function upsertProvider(
+export async function upsertChannel(token: string, id: string, data: ChannelUpdate): Promise<ChannelsResponse> {
+  const resp = await apiFetch(`/config/channels/${encodeURIComponent(id)}`, jsonInit(token, 'PUT', data));
+  return resp.json();
+}
+
+export async function deleteChannel(token: string, id: string): Promise<ChannelsResponse> {
+  const resp = await apiFetch(`/config/channels/${encodeURIComponent(id)}`, { method: 'DELETE', headers: authHeaders(token) });
+  return resp.json();
+}
+
+/** Pull the model list: a saved channel by id, or draft type/base_url/api_key (empty key = the channel's). */
+export async function pullChannelModels(
   token: string,
-  name: string,
-  data: { base_url?: string; api_key?: string; model?: string },
-): Promise<ProvidersResponse> {
-  const resp = await apiFetch(`/config/providers/${encodeURIComponent(name)}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-    body: JSON.stringify(data),
-  });
+  data: { channel?: string; type?: string; base_url?: string; api_key?: string },
+): Promise<{ type: string; models: string[] }> {
+  const resp = await apiFetch('/config/channels/models', jsonInit(token, 'POST', data));
   return resp.json();
 }
 
-export async function deleteProvider(token: string, name: string): Promise<ProvidersResponse> {
-  const resp = await apiFetch(`/config/providers/${encodeURIComponent(name)}`, {
-    method: 'DELETE',
-    headers: authHeaders(token),
-  });
+/** Result of POST /config/channels/{id}/test. failure_kind comes from providers/failure.classify. */
+export interface ChannelTestResult {
+  ok: boolean;
+  channel: string;
+  type: string;
+  model: string;
+  stream: boolean;
+  elapsed_ms: number;
+  status_code: number | null;
+  reply?: string;
+  failure_kind?: string;
+  error?: string;
+}
+
+/** One tiny real request on a saved channel (its saved key); a non-empty model tests that model instead. */
+export async function testChannel(token: string, id: string, model = ''): Promise<ChannelTestResult> {
+  const resp = await apiFetch(`/config/channels/${encodeURIComponent(id)}/test`, jsonInit(token, 'POST', { model }));
   return resp.json();
 }
 
-export async function setActiveProvider(token: string, provider: string): Promise<ProvidersResponse> {
-  const resp = await apiFetch('/config/active-provider', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-    body: JSON.stringify({ provider }),
-  });
+/** A role's fallback order (channel ids). */
+export async function updateFallbacks(token: string, role: string, fallbacks: string[]): Promise<ChannelsResponse> {
+  const resp = await apiFetch(`/config/fallbacks/${encodeURIComponent(role)}`, jsonInit(token, 'PUT', { fallbacks }));
   return resp.json();
 }
 
-export async function updateFallbacks(
-  token: string,
-  fallbacks: FallbackEntryUpdate[],
-): Promise<ProvidersResponse> {
-  const resp = await apiFetch('/config/fallbacks', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-    body: JSON.stringify({ fallbacks }),
-  });
+export async function setModelVision(token: string, model: string, vision: boolean): Promise<ChannelsResponse> {
+  const resp = await apiFetch('/config/model-vision', jsonInit(token, 'PUT', { model, vision }));
   return resp.json();
 }
 
-export async function setModelVision(token: string, model: string, vision: boolean): Promise<ProvidersResponse> {
-  const resp = await apiFetch('/config/model-vision', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-    body: JSON.stringify({ model, vision }),
-  });
-  return resp.json();
-}
-
-export async function getSystemModel(token: string, slot: string): Promise<SystemModelPublic> {
-  const resp = await apiFetch(`/config/system-models/${encodeURIComponent(slot)}`, { headers: authHeaders(token) });
-  return resp.json();
-}
-
-export async function updateSystemModel(
-  token: string,
-  slot: string,
-  data: { provider?: string; model?: string; base_url?: string; api_key?: string },
-): Promise<SystemModelPublic> {
-  const resp = await apiFetch(`/config/system-models/${encodeURIComponent(slot)}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-    body: JSON.stringify(data),
-  });
+/** node_models.<node_id>: undefined keeps a field, empty string clears it (empty channel = main). */
+export async function updateNodeModel(token: string, nodeId: string, data: Partial<ChannelRef>): Promise<ChannelRef> {
+  const resp = await apiFetch(`/config/node-models/${encodeURIComponent(nodeId)}`, jsonInit(token, 'PUT', data));
   return resp.json();
 }
 
@@ -936,30 +1146,6 @@ export async function getAllToolNames(token: string): Promise<string[]> {
   // client settings page can show recommended tools plus every other tool returned
   // by the running server, while failed auth still falls back in the UI.
   const resp = await apiFetch('/admin/config/all-tool-names', { headers: authHeaders(token) });
-  return resp.json();
-}
-
-// ── Model config ──
-
-export async function getModelConfig(token: string): Promise<{
-  model: string;
-  base_url: string;
-  api_key_present: boolean;
-  api_key?: string;
-}> {
-  const resp = await apiFetch('/config/openai/secret', { headers: authHeaders(token) });
-  return resp.json();
-}
-
-export async function updateModelConfig(
-  token: string,
-  params: { model?: string; base_url?: string; api_key?: string },
-): Promise<any> {
-  const resp = await apiFetch('/config/openai', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-    body: JSON.stringify(params),
-  });
   return resp.json();
 }
 
@@ -1152,8 +1338,7 @@ export interface ActiveNodeResponse {
   effective_provider?: string;
   effective_model?: string;
   effective_base_url?: string;
-  node_provider?: string;
-  node_model?: string;
+  effective_channel?: string;
 }
 
 export async function getActiveNode(sessionId: string): Promise<ActiveNodeResponse> {
@@ -1172,15 +1357,20 @@ export async function switchNode(sessionId: string, targetNodeId: string): Promi
 
 // ── App config (public, no auth needed) ──
 
+export interface ChannelSummary {
+  id: string;
+  name: string;
+  type: string;
+  model: string;
+}
+
 export interface AppConfigPublic {
   version?: number;
-  provider: string;
-  openai: { model: string; base_url: string; api_key_present?: boolean; api_key?: string };
+  main_model: string;
+  channels: ChannelSummary[];
   entry_node_id?: string;
   default_entry_node_id?: string;
   shell?: { entry_node_id?: string };
-  // [2026-06-07] Provider name → default model mapping for all configured providers.
-  provider_models?: Record<string, string>;
 }
 
 export async function getConfig(): Promise<AppConfigPublic> {
@@ -1279,7 +1469,9 @@ export async function compactSession(sessionId: string, keepRecent = 6): Promise
   // How: read the stored token and include auth headers only when a token exists.
   // Purpose: preserve existing callers while protecting manual compaction.
   const _token = getStoredAdminToken();
+  // 压缩要等摘要模型返回，可能远超普通写请求的上限。
   const resp = await apiFetch(`/sessions/${encodeURIComponent(sessionId)}/compact`, {
+    timeoutMs: LONG_TIMEOUT_MS,
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...(_token ? authHeaders(_token) : {}) },
     body: JSON.stringify({ keep_recent: keepRecent }),

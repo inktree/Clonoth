@@ -11,7 +11,6 @@ import {
   cancelActiveTasks,
   deleteSession,
   getSessionHistoryPage,
-  listAllSessions,
   postInbound,
   preemptTask,
   retryInbound,
@@ -44,18 +43,14 @@ import {
   getConversationKey,
   getInitialTitleFromClientPrefs,
   getStringValue,
-  isEntryBranchSessionId,
   isRecord,
   loadLastActiveConversationId,
   loadTitleCache,
   normalizeContextUsage,
-  normalizeConversationKey,
   saveLastActiveConversationId,
   saveTitleCache,
   selectOrderedMessagesFromState,
   setHashForConversation,
-  sortConversationsByRecency,
-  titleFromSession,
   upsertConversationMeta,
 } from './chatTypes';
 import {
@@ -64,9 +59,11 @@ import {
   selectHasActiveChildNodesFromState,
 } from './eventRouting';
 import { hydrateStructuredHistory, removeConversationMessages } from './historyHydration';
+import { newConversationEntryNodeId, useSettingsStore } from './settingsStore';
 import { resetEventPumpState, startEventPump, stopEventPump } from './eventPump';
 import {
   loadContextUsageIntoStore,
+  loadConversationListIntoStore,
   replayPendingApprovals,
   restoreGeneratingStateFromBackend,
 } from './sessionRecovery';
@@ -122,58 +119,9 @@ async function loadStartupSessions(set: StoreSetter, get: StoreGetter) {
   if (startupLoaded) return;
   startupLoaded = true;
 
-  // [2026-09-02] Why: a fixed 50-row page could hide older web conversations once
-  // the registry grows. How: paginate channel=web until a short page ends the scan.
-  // Purpose: the sidebar always reflects every web session, not just the newest 50.
-  const serverSessions = await listAllSessions('web');
-  const userSessions = (serverSessions || []).filter((session) =>
-    !isEntryBranchSessionId(session.session_id)
-    && !session.parent_session_id
-    && session.channel !== 'system'
-    && !session.conversation_key?.startsWith('system:')
-  );
-  if (userSessions.length === 0) {
-    startEventPump(set, get);
-    return;
-  }
-
-  const titleCache = loadTitleCache();
-  const seenConversationIds = new Set<string>();
-  const conversations = userSessions.flatMap((session) => {
-    const conversationId = normalizeConversationKey(session.conversation_key) || session.session_id;
-    if (seenConversationIds.has(conversationId)) return [];
-    seenConversationIds.add(conversationId);
-    return [{
-      id: conversationId,
-      sessionId: session.session_id,
-      conversationKey: session.conversation_key,
-      title: titleCache[conversationId] || titleFromSession(session.conversation_key, session.session_id),
-      workspaceName: session.workspace_name || undefined,
-      updatedAt: session.updated_at || session.created_at || new Date().toISOString(),
-    }];
-  });
-
-  const restoredCache = loadTitleCache();
-  let cacheUpdated = false;
-  for (const conv of conversations) {
-    if (conv.title && conv.title !== '新对话' && conv.title !== 'New conversation' && restoredCache[conv.id] !== conv.title) {
-      restoredCache[conv.id] = conv.title;
-      cacheUpdated = true;
-    }
-  }
-  if (cacheUpdated) saveTitleCache(restoredCache);
-
-  const sortedConversations = sortConversationsByRecency(conversations);
-  set((state) => ({
-    conversations: sortedConversations,
-    activeConversationId: state.activeConversationId || null,
-    conversationIdsBySession: sortedConversations.reduce<Record<string, string>>((acc, conversation) => {
-      if (conversation.sessionId) acc[conversation.sessionId] = conversation.id;
-      return acc;
-    }, { ...state.conversationIdsBySession }),
-  }));
-
+  const sortedConversations = await loadConversationListIntoStore(set, get);
   startEventPump(set, get);
+  if (sortedConversations.length === 0) return;
 
   const hashConvId = getConversationIdFromHash();
   const persistedActiveId = loadLastActiveConversationId();
@@ -218,10 +166,13 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
     const state = get();
     const target = state.conversations.find((conversation) => conversation.id === id);
     const targetIsGenerating = target?.sessionId ? Boolean(state.generatingBySession[target.sessionId]) : false;
+    const targetIsStale = Boolean(state.staleConversationIds[id]);
     setHashForConversation(id);
     saveLastActiveConversationId(id);
+    const { [id]: _reloaded, ...staleConversationIds } = state.staleConversationIds;
     set({
       activeConversationId: id,
+      staleConversationIds: target?.sessionId ? staleConversationIds : state.staleConversationIds,
       viewingChildSessionId: null,
       viewingChildTitle: null,
       viewingChildConversationKey: null,
@@ -236,7 +187,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
     if (target?.sessionId) {
       const isConnected = state.connectionStatus === 'open';
       const hasExistingMessages = Boolean(state.messageOrderByConversation[id]?.length);
-      if (targetIsGenerating && isConnected && hasExistingMessages) {
+      if (targetIsGenerating && isConnected && hasExistingMessages && !targetIsStale) {
         void loadContextUsageIntoStore(target.sessionId, set, get);
         void replayPendingApprovals(target.sessionId, set, get);
         return;
@@ -403,7 +354,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
     saveTitleCache(cache);
   },
 
-  sendMessage: async (text, attachments, entryNodeId, providerOverride) => {
+  sendMessage: async (text, attachments, providerOverride) => {
     const trimmed = text.trim();
     const displayText = stripClientOnlyTtsInstruction(trimmed);
     if (!trimmed && (!attachments || attachments.length === 0)) return;
@@ -435,7 +386,6 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
           text: trimmed,
           attachments: uploadedAttachments,
           use_context: true,
-          entry_node_id: entryNodeId,
           provider_override: providerOverride ?? undefined,
           session_id: temporarySessionId,
         });
@@ -536,6 +486,11 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
     saveLastActiveConversationId(conversationId);
     const existingConversation = get().conversations.find((conversation) => conversation.id === conversationId);
     const conversationKey = getConversationKey(existingConversation || { id: conversationId });
+    // 入口节点只在这条消息新建会话时指定，且只按 newConversationEntryNodeId 的规则取；
+    // 后端把 payload 入口排在会话记录之前，已有会话（含子会话）再带会改掉它的路由。
+    const entryNodeId = existingConversation?.sessionId
+      ? undefined
+      : newConversationEntryNodeId(useSettingsStore.getState()) || undefined;
 
     set((current) => ({
       conversations: upsertConversationMeta(current.conversations, {
@@ -565,6 +520,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
         provider_override: providerOverride ?? undefined,
       });
       sessionId = result.session_id;
+      if (!existingConversation?.sessionId) useSettingsStore.getState().setPendingEntryNodeId('');
       const inboundSeq = result.inbound_seq;
       if (inboundSeq != null) {
         const optimisticId = `message:${conversationId}:user:inbound:${inboundSeq}`;

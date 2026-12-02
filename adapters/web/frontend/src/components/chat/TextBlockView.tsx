@@ -11,6 +11,7 @@ import type { TextBlock } from '../../types/message';
 import { INLINE_BLOCK_BODY_TEXT_CLASS, INLINE_BLOCK_INDENT_CLASS, INLINE_TEXT_BORDER_BASE_CLASS, type MessageRenderContext } from './renderingConstants';
 import { annotateText, getAnnotatorVersion, type AnnotatorMatch } from '../../store/annotators';
 import { callHostAction } from '../../store/hostActions';
+import { parseTtsSegments } from '../../utils/ttsMarkup';
 
 interface TextBlockViewProps {
   block: TextBlock;
@@ -24,8 +25,8 @@ function getTextBorderClassName(messageContext?: MessageRenderContext): string {
   // Purpose: text receives the colored bar while sibling thinking and tool blocks
   // keep their normal inline alignment.
   if (messageContext?.role !== 'assistant') return '';
-  if (messageContext.completionType === 'reply') return `${INLINE_TEXT_BORDER_BASE_CLASS} border-blue-400`;
-  if (messageContext.completionType === 'finish' && messageContext.status !== 'failed') return `${INLINE_TEXT_BORDER_BASE_CLASS} border-green-400`;
+  if (messageContext.completionType === 'reply') return `${INLINE_TEXT_BORDER_BASE_CLASS} border-[var(--duties-info)]`;
+  if (messageContext.completionType === 'finish' && messageContext.status !== 'failed') return `${INLINE_TEXT_BORDER_BASE_CLASS} border-[var(--duties-success)]`;
   return '';
 }
 
@@ -45,25 +46,10 @@ function isAssistantFreeProse(block: TextBlock, messageContext?: MessageRenderCo
 const TOOL_CALL_PATTERN = /<<<TOOL_CALL>>>[\s\S]*?<<<END_TOOL_CALL>>>/g;
 const TRAILING_TOOL_CALL_PATTERN = /<<<(?:TOOL_CALL|END_TOOL_CALL)>>>[\s\S]*$/;
 
-const CODE_FENCE_SPLIT_PATTERN = /(```[\s\S]*?```)/g;
-
-function stripTtsMarkersOutsideCodeFences(text: string): string {
-  return text
-    .split(CODE_FENCE_SPLIT_PATTERN)
-    .map((part) => {
-      if (part.startsWith('```')) return part;
-      return part
-        .replace(/<tts>([\s\S]*?)<\/tts>/gi, '$1')
-        .replace(/\[\[tts\]\]([\s\S]*?)\[\[\/tts\]\]/gi, '$1');
-    })
-    .join('');
-}
-
 function cleanProtocolMarkers(text: string): string {
   let cleaned = text.replace(TOOL_CALL_PATTERN, '').replace(TRAILING_TOOL_CALL_PATTERN, '');
   cleaned = cleaned.replace(/<<<(?:TOOL_CALL|END_TOOL_CALL)>>>/g, '');
-  cleaned = stripTtsMarkersOutsideCodeFences(cleaned);
-  return cleaned.trim();
+  return parseTtsSegments(cleaned).display;
 }
 
 function isDiffFence(className: string | undefined): boolean {
@@ -222,7 +208,7 @@ export const TextBlockView = ({ block, messageContext }: TextBlockViewProps) => 
         // [2026-06-01] Why: the streaming cursor used a block Unicode glyph.
         // How: draw the cursor as a small CSS rectangle instead. Purpose: live text
         // rendering does not rely on decorative Unicode symbols.
-        <span aria-label="流式输出光标" className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-blue-500 align-middle" />
+        <span aria-label="流式输出光标" className="ml-0.5 inline-block h-4 w-1.5 animate-pulse bg-[var(--duties-info)] align-middle" />
       )}
     </div>
   );

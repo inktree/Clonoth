@@ -8,8 +8,9 @@ import { create } from 'zustand';
 export type TitleGenerationMode = 'auto' | 'manual' | 'first-message';
 export type ApprovalLevel = 'manual' | 'smart' | 'yolo';
 export type TtsReplyMode = 'off' | 'voice-input' | 'always';
-export type TtsBackend = 'mimo' | 'ryza_onnx';
-export type TtsVoicePreset = 'normal_cn' | 'normal_ja' | 'whisper_cn' | 'whisper_ja';
+// [2026-11-29] 主题偏好与其他前端本地偏好同存一个 localStorage 键；index.html 的首屏脚本
+// 直接读取该键的 theme 字段，改名或改值域时两处须同步（theme.test.ts 覆盖）。
+export type ThemePreference = 'light' | 'dark' | 'system';
 
 export interface ClientPrefs {
   // [2026-06-05] Why: automatic approvals now have a top-level safety mode instead
@@ -22,9 +23,12 @@ export interface ClientPrefs {
   thinkingDefaultCollapsed: boolean;
   toolResultsDefaultCollapsed: boolean;
   ttsReplyMode: TtsReplyMode;
-  ttsBackend: TtsBackend;
-  ttsVoicePreset: TtsVoicePreset;
+  /** Configured TTS backend name ('' = the server default, see GET /v1/audio/tts/backends). */
+  ttsBackend: string;
+  /** Voice for ttsBackend ('' = that backend's default). A voice on the <tts> tag wins. */
+  ttsVoice: string;
   ttsVolume: number;
+  theme: ThemePreference;
 }
 
 interface ClientPrefsState extends ClientPrefs {
@@ -36,9 +40,10 @@ interface ClientPrefsState extends ClientPrefs {
   setThinkingDefaultCollapsed: (collapsed: boolean) => void;
   setToolResultsDefaultCollapsed: (collapsed: boolean) => void;
   setTtsReplyMode: (mode: TtsReplyMode) => void;
-  setTtsBackend: (backend: TtsBackend) => void;
-  setTtsVoicePreset: (preset: TtsVoicePreset) => void;
+  setTtsBackend: (backend: string) => void;
+  setTtsVoice: (voice: string) => void;
   setTtsVolume: (volume: number) => void;
+  setTheme: (theme: ThemePreference) => void;
   resetClientPrefs: () => void;
 }
 
@@ -65,9 +70,10 @@ export const DEFAULT_CLIENT_PREFS: ClientPrefs = {
   thinkingDefaultCollapsed: true,
   toolResultsDefaultCollapsed: true,
   ttsReplyMode: 'voice-input',
-  ttsBackend: 'mimo',
-  ttsVoicePreset: 'normal_cn',
+  ttsBackend: '',
+  ttsVoice: '',
   ttsVolume: 0.6,
+  theme: 'system',
 };
 
 function isTitleGenerationMode(value: unknown): value is TitleGenerationMode {
@@ -85,12 +91,8 @@ function isTtsReplyMode(value: unknown): value is TtsReplyMode {
   return value === 'off' || value === 'voice-input' || value === 'always';
 }
 
-function isTtsBackend(value: unknown): value is TtsBackend {
-  return value === 'mimo' || value === 'ryza_onnx';
-}
-
-function isTtsVoicePreset(value: unknown): value is TtsVoicePreset {
-  return value === 'normal_cn' || value === 'normal_ja' || value === 'whisper_cn' || value === 'whisper_ja';
+export function isThemePreference(value: unknown): value is ThemePreference {
+  return value === 'light' || value === 'dark' || value === 'system';
 }
 
 function clampTtsVolume(value: unknown): number | undefined {
@@ -119,9 +121,10 @@ function readStoredPrefs(): Partial<ClientPrefs> {
       thinkingDefaultCollapsed: typeof parsed.thinkingDefaultCollapsed === 'boolean' ? parsed.thinkingDefaultCollapsed : undefined,
       toolResultsDefaultCollapsed: typeof parsed.toolResultsDefaultCollapsed === 'boolean' ? parsed.toolResultsDefaultCollapsed : undefined,
       ttsReplyMode: isTtsReplyMode(parsed.ttsReplyMode) ? parsed.ttsReplyMode : undefined,
-      ttsBackend: isTtsBackend(parsed.ttsBackend) ? parsed.ttsBackend : undefined,
-      ttsVoicePreset: isTtsVoicePreset(parsed.ttsVoicePreset) ? parsed.ttsVoicePreset : undefined,
+      ttsBackend: typeof parsed.ttsBackend === 'string' ? parsed.ttsBackend : undefined,
+      ttsVoice: typeof parsed.ttsVoice === 'string' ? parsed.ttsVoice : undefined,
       ttsVolume: clampTtsVolume(parsed.ttsVolume),
+      theme: isThemePreference(parsed.theme) ? parsed.theme : undefined,
     };
   } catch {
     return {};
@@ -155,8 +158,9 @@ function publicPrefs(state: ClientPrefsState): ClientPrefs {
     toolResultsDefaultCollapsed: state.toolResultsDefaultCollapsed,
     ttsReplyMode: state.ttsReplyMode,
     ttsBackend: state.ttsBackend,
-    ttsVoicePreset: state.ttsVoicePreset,
+    ttsVoice: state.ttsVoice,
     ttsVolume: state.ttsVolume,
+    theme: state.theme,
   };
 }
 
@@ -224,15 +228,15 @@ export const useClientPrefsStore = create<ClientPrefsState>((set, get) => ({
   }),
 
   setTtsBackend: (backend) => set((state) => {
-    const nextState = { ...state, ttsBackend: backend };
+    const nextState = { ...state, ttsBackend: backend, ttsVoice: '' };
     persistPrefs(publicPrefs(nextState));
-    return { ttsBackend: backend };
+    return { ttsBackend: backend, ttsVoice: '' };
   }),
 
-  setTtsVoicePreset: (preset) => set((state) => {
-    const nextState = { ...state, ttsVoicePreset: preset };
+  setTtsVoice: (voice) => set((state) => {
+    const nextState = { ...state, ttsVoice: voice };
     persistPrefs(publicPrefs(nextState));
-    return { ttsVoicePreset: preset };
+    return { ttsVoice: voice };
   }),
 
   setTtsVolume: (volume) => set((state) => {
@@ -240,6 +244,12 @@ export const useClientPrefsStore = create<ClientPrefsState>((set, get) => ({
     const nextState = { ...state, ttsVolume: nextVolume };
     persistPrefs(publicPrefs(nextState));
     return { ttsVolume: nextVolume };
+  }),
+
+  setTheme: (theme) => set((state) => {
+    const nextState = { ...state, theme };
+    persistPrefs(publicPrefs(nextState));
+    return { theme };
   }),
 
   resetClientPrefs: () => {

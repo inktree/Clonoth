@@ -3,11 +3,13 @@ from __future__ import annotations
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import hashlib
+import inspect
 from pathlib import Path
 from typing import Any
 
-from clonoth_runtime import load_yaml_dict, resolve_env_ref
+import clonoth_channels as chn
 
+from .channel_cooldown import cooldown_scope
 from .node import Node
 
 _current_sticky_sid_var: ContextVar[str] = ContextVar("_current_sticky_sid_var", default="")
@@ -136,118 +138,136 @@ def wrap_http_with_sticky_session(
 @dataclass
 class ResolvedProvider:
     model: str
-    # [provider-registry 2026-05-03] provider_type 是 ProviderRegistry 的 key。
-    # 原因：provider 名称已插件化；做法：这里只保存字符串，不列死内置集合；目的：保持模型解析层与具体 provider 解耦。
-    provider_type: str = "openai"
-    api_key: str | None = None   # None 表示使用全局默认
-    base_url: str | None = None  # None 表示使用全局默认
+    # provider_type 是 ProviderRegistry 的 key（渠道方案的 type）。
+    provider_type: str
+    api_key: str = ""
+    base_url: str = ""
     provider_options: dict[str, Any] = field(default_factory=dict)
+    channel_id: str = ""
+    # engine.channel_cooldown scope; empty when a session override replaced the
+    # address or key (no longer the configured channel, so it never cools down).
+    cooldown_scope: str = ""
+
+
+def channel_provider(ch: chn.Channel, *, replaced: bool = False) -> ResolvedProvider:
+    """One configured channel as a ResolvedProvider (its options become provider_options).
+
+    ``replaced``: a session override swapped the address or key, so the result is no
+    longer the configured channel and gets no cooldown scope.
+    """
+    po: dict[str, Any] = {k: v for k, v in ch.options.items() if k != "sticky_session"}
+    if "sticky_session" in ch.options:
+        po["_provider_sticky_session"] = ch.options["sticky_session"]
+    return ResolvedProvider(model=ch.model, provider_type=ch.type, api_key=ch.api_key,
+                            base_url=ch.base_url, provider_options=po, channel_id=ch.id,
+                            cooldown_scope="" if replaced else cooldown_scope(ch.id, ch.model))
 
 
 def resolve_provider(
     workspace_root: Path,
     node: Node,
-    provider_default: str,
     session_override: dict[str, Any] | None = None,
-    provider_configs: dict[str, Any] | None = None,
-    default_provider_type: str = "openai",
+    cfg: dict[str, Any] | None = None,
 ) -> ResolvedProvider:
-    """根据全局、节点和 session 配置解析模型和可选 api_key/base_url。
+    """节点要用的渠道：角色渠道 / node_models / 主模型，再叠加会话覆盖（clonoth_channels）。
 
-    provider_configs: 从 config.yaml 加载的所有 provider section（如 openai,
-    deepseek, openai-responses 等），用于在 model/base_url/api_key 为空时从对应 provider 取默认值。
-    default_provider_type: config.yaml 里的全局 active provider。节点未写 provider 时使用它。
+    Raises clonoth_channels.ChannelError when no scheme is configured.
     """
-    model = node.model.strip() if node.model else ""
-
-    api_key = node.api_key.strip() if node.api_key else None
-    base_url = node.base_url.strip() if node.base_url else None
-
-    # 从 node.provider 获取 ProviderRegistry key；节点未写 provider 时使用全局 active provider。
-    # [AutoC 2026-06-16] Why: Settings → Model → ACTIVE 表示全局默认渠道，
-    # but empty node.provider used to hard-code openai. How: let callers pass the
-    # config.yaml provider field as default_provider_type. Purpose: selecting
-    # deepseek/openai-responses as active changes default AI nodes without editing YAML.
-    provider_type = (node.provider.strip() if node.provider else "") or (default_provider_type or "").strip() or "openai"
-
+    cfg = cfg if cfg is not None else chn.load_config(workspace_root)
+    ch = chn.node_channel(cfg, node.id, root=workspace_root)
     override = session_override if isinstance(session_override, dict) else {}
-    # [AutoC 2026-06-01] Why: provider selection now has a session-scoped layer
-    # used by the supervisor API. How: compute the existing global→node result
-    # first, then overlay non-empty session_override fields for provider/model,
-    # api_key, and base_url. Purpose: the priority is session > node > global
-    # without changing older resolve_provider call sites.
-    override_provider = str(override.get("provider") or override.get("provider_type") or "").strip().lower()
-    override_model = str(override.get("model") or "").strip()
-    override_api_key = str(override.get("api_key") or "").strip()
-    override_base_url = str(override.get("base_url") or "").strip()
-    if override_provider:
-        provider_type = override_provider
-    if override_model:
-        model = override_model
-    if override_api_key:
-        api_key = override_api_key
-    if override_base_url:
-        base_url = override_base_url
+    ch = chn.apply_session_override(cfg, ch, override, root=workspace_root)
 
-    override_po: dict[str, Any] = {}
+    replaced = any(str(override.get(k) or "").strip() for k in ("base_url", "api_key"))
+    rp = channel_provider(ch, replaced=replaced)
+    po = rp.provider_options
     raw_override_po = override.get("provider_options")
     if isinstance(raw_override_po, dict):
-        override_po.update(raw_override_po)
-    for _ov_key in ("reasoning_field", "reasoning_effort", "max_tokens", "max_completion_tokens", "thought_summary"):
-        if _ov_key in override and override[_ov_key] is not None:
-            override_po[_ov_key] = override[_ov_key]
+        po.update(raw_override_po)
+    for key in ("reasoning_field", "reasoning_effort", "max_tokens", "max_completion_tokens", "thought_summary"):
+        if override.get(key) is not None:
+            po[key] = override[key]
     raw_override_tc = override.get("thinking_config")
     if isinstance(raw_override_tc, dict):
-        existing_tc = override_po.get("thinking_config")
-        if isinstance(existing_tc, dict):
-            override_po["thinking_config"] = {**existing_tc, **raw_override_tc}
-        else:
-            override_po["thinking_config"] = dict(raw_override_tc)
-
-    # [2026-06-07] Why: when a node sets provider but leaves model/base_url/api_key
-    # empty, the old code fell back to the global active provider's values, not the
-    # target provider's own config section. How: if fields are still empty after
-    # node and session override, look up provider_configs[provider_type]. Purpose:
-    # provider selection becomes authoritative: provider=X inherits X's defaults
-    # unless overridden by session or node fields.
-    if not provider_configs:
-        try:
-            _root_cfg_path = Path(__file__).resolve().parent.parent / "data" / "config.yaml"
-            if _root_cfg_path.is_file():
-                _raw_c = load_yaml_dict(_root_cfg_path)
-                if isinstance(_raw_c, dict):
-                    provider_configs = {
-                        k: v for k, v in _raw_c.items()
-                        if isinstance(v, dict) and any(pk in v for pk in ("base_url", "api_key", "model"))
-                    }
-        except Exception:
-            pass
-    pcfg = (provider_configs or {}).get(provider_type)
-    if not isinstance(pcfg, dict) and provider_type in ("gemini", "gemini-vertex", "gemini-aistudio"):
-        pcfg = (provider_configs or {}).get("gemini-vertex") or (provider_configs or {}).get("gemini")
-    if isinstance(pcfg, dict):
-        if not model and pcfg.get("model"):
-            model = resolve_env_ref(str(pcfg["model"]).strip())
-        if not base_url and pcfg.get("base_url"):
-            base_url = resolve_env_ref(str(pcfg["base_url"]).strip())
-        if not api_key and pcfg.get("api_key"):
-            api_key = resolve_env_ref(str(pcfg["api_key"]).strip())
-        if "sticky_session" in pcfg and "sticky_session" not in override_po:
-            override_po["_provider_sticky_session"] = pcfg.get("sticky_session")
-        for _opt_key in ("reasoning_field", "reasoning_effort", "max_tokens", "max_completion_tokens", "thought_summary"):
-            if _opt_key in pcfg and _opt_key not in override_po:
-                override_po[_opt_key] = pcfg.get(_opt_key)
-    if not model:
-        model = provider_default or "gpt-4o-mini"
+        existing_tc = po.get("thinking_config")
+        po["thinking_config"] = {**existing_tc, **raw_override_tc} if isinstance(existing_tc, dict) else dict(raw_override_tc)
 
     cur_sid = _current_sticky_sid_var.get()
     if cur_sid and getattr(node, "persistent", False) and not cur_sid.endswith(f":{node.id}"):
-        override_po.setdefault("_sticky_session_id", f"{cur_sid}:{node.id}")
+        po.setdefault("_sticky_session_id", f"{cur_sid}:{node.id}")
+    return rp
 
-    return ResolvedProvider(
-        model=model,
-        provider_type=provider_type,
-        api_key=api_key or None,
-        base_url=base_url or None,
-        provider_options=override_po,
-    )
+
+def merge_provider_options(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge provider options; ``overlay`` wins (copies, never mutates inputs)."""
+    # [AutoC 2026-06-01] Why: provider-wide defaults belong in runtime.yaml, but
+    # individual nodes still need to override a nested option such as reasoning
+    # effort. Purpose: pass one complete provider_options dict to provider adapters
+    # without mutating runtime or node configuration objects.
+    merged: dict[str, Any] = dict(base or {})
+    for key, value in (overlay or {}).items():
+        base_value = merged.get(key)
+        if isinstance(base_value, dict) and isinstance(value, dict):
+            merged[key] = merge_provider_options(base_value, value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def provider_options_for(runtime_cfg: dict[str, Any], rp: ResolvedProvider,
+                         node_options: Any = None) -> dict[str, Any]:
+    """runtime.yaml providers.<type>.options, then the node's provider_options, then the channel's."""
+    provider_cfg = (runtime_cfg.get("providers") or {}).get(rp.provider_type)
+    global_options = provider_cfg.get("options") if isinstance(provider_cfg, dict) else {}
+    if not isinstance(global_options, dict):
+        global_options = {}
+    po = merge_provider_options(global_options, node_options if isinstance(node_options, dict) else {})
+    if isinstance(rp.provider_options, dict) and rp.provider_options:
+        po = merge_provider_options(po, rp.provider_options)
+    return po
+
+
+def _instantiate_provider(provider_cls: type, init_kwargs: dict[str, Any]) -> Any:
+    """Instantiate a provider, passing only kwargs its constructor accepts."""
+    # [provider-registry 2026-05-03] Provider constructors differ (OpenAI takes no
+    # provider_options); a constructor declaring **kwargs gets the full superset.
+    parameters = inspect.signature(provider_cls).parameters
+    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters.values()):
+        return provider_cls(**init_kwargs)
+    allowed = {
+        name
+        for name, param in parameters.items()
+        if param.kind in {inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}
+    }
+    return provider_cls(**{key: value for key, value in init_kwargs.items() if key in allowed})
+
+
+def create_provider(rp: ResolvedProvider, *, llm_http: Any, provider_options: dict[str, Any]) -> Any:
+    """The provider object for ``rp`` through ProviderRegistry — the one construction path
+    (task inference and the channel test both use it).
+
+    Raises clonoth_channels.ChannelError when the channel's type is not registered.
+    """
+    from providers import registry as provider_registry
+
+    provider_cls = provider_registry.get((rp.provider_type or "").strip().lower())
+    if provider_cls is None:
+        raise chn.ChannelError(
+            f"渠道方案「{rp.channel_id}」的类型 '{rp.provider_type}' 未注册（可选：{provider_registry.list()}）")
+    effective_po = merge_provider_options(rp.provider_options or {}, provider_options)
+    # sticky_session: explicit provider_options (session_override > node > runtime)
+    # > the channel's own setting (_provider_sticky_session).
+    sticky_cfg = effective_po.get("sticky_session")
+    if sticky_cfg is None:
+        sticky_cfg = effective_po.get("_provider_sticky_session")
+    sticky_sid = str(effective_po.get("_sticky_session_id") or _current_sticky_sid_var.get() or "").strip()
+    provider = _instantiate_provider(provider_cls, {
+        "http": wrap_http_with_sticky_session(llm_http, sticky_cfg, sticky_sid),
+        "api_key": rp.api_key,
+        "base_url": rp.base_url or None,
+        "model": rp.model,
+        "provider_options": effective_po,
+    })
+    provider.channel_id = rp.channel_id
+    provider.cooldown_scope = rp.cooldown_scope
+    return provider
