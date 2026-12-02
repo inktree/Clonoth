@@ -22,13 +22,14 @@ export interface FallbackChainProps {
   onChanged: (resp: ChannelsResponse) => void;
   /** Format for a new fallback channel; defaults to the main model's. */
   defaultType?: string;
+  testable?: boolean;
   showVision?: boolean;
   /** Non-empty when the chain is not used (its role channel is off); the chain is greyed out with this note. */
   inactive?: string;
 }
 
 export const FallbackChain = ({
-  token, role, title, hint, data, onChanged, defaultType, showVision = false, inactive,
+  token, role, title, hint, data, onChanged, defaultType, testable = true, showVision = false, inactive,
 }: FallbackChainProps) => {
   const [pending, setPending] = useState('');
   const byId: Record<string, ChannelPublic> = Object.fromEntries(data.channels.map(c => [c.id, c]));
@@ -91,6 +92,7 @@ export const FallbackChain = ({
             onChanged={onChanged}
             registered={registered}
             showVision={showVision}
+            testable={testable}
             title={c.name}
             token={token}
           />
@@ -107,6 +109,7 @@ export const FallbackChain = ({
             nameEditable
             onChanged={resp => { onChanged(resp); setPending(''); }}
             registered={registered}
+            testable={testable}
             title={`备用 ${ids.length + 1}`}
             token={token}
           />

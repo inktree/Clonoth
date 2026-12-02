@@ -205,6 +205,7 @@ export const ModelSettingsPage = () => {
         inactive={primary?.enabled ? undefined : '上面的生图渠道未启用，整个生图方式不可用，备用链路不会被使用。'}
         onChanged={apply}
         role={key}
+        testable={key !== 'image_gpt'}
         title={`${ROLES[key].title}备用链路`}
         token={token}
       />

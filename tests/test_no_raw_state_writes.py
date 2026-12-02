@@ -22,6 +22,8 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("toolbox/builtins/system.py", "write_text"): "user file edit (E3)",
     # Per-call raw tool output under a unique artifact name, read back only by the same task.
     ("engine/tool_step.py", "write_text"): "unique tool-result artifact",
+    # Generated image bytes under a unique name.
+    ("tools/gpt_image_2.py", "open-w"): "unique image attachment",
     # Per-request payload temp files for the NovelAI client, unique name, deleted after use.
     ("plugins/draw/backends/novelai.py", "write_text"): "unique request payload temp file",
     # Cleanup throttle timestamp; an unreadable value only triggers one extra cleanup.
