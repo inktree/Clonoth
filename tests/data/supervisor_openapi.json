@@ -4445,7 +4445,8 @@
   },
   "/v1/config/channels/{channel_id}/test": {
    "post": {
-    "operationId": "test_channel_v1_config_channels__channel_id__test_post",
+    "description": "用已保存的渠道（可换模型）发一次极小的真实请求，返回是否可用（engine.channel_probe）。",
+    "operationId": "check_channel_v1_config_channels__channel_id__test_post",
     "parameters": [
      {
       "in": "path",
@@ -4480,7 +4481,7 @@
        "application/json": {
         "schema": {
          "additionalProperties": true,
-         "title": "Response Test Channel V1 Config Channels  Channel Id  Test Post",
+         "title": "Response Check Channel V1 Config Channels  Channel Id  Test Post",
          "type": "object"
         }
        }
@@ -4498,7 +4499,7 @@
       "description": "Validation Error"
      }
     },
-    "summary": "Test Channel"
+    "summary": "Check Channel"
    }
   },
   "/v1/config/fallbacks/{role}": {

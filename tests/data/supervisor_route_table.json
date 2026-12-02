@@ -684,7 +684,7 @@
     "methods": [
      "POST"
     ],
-    "name": "test_channel",
+    "name": "check_channel",
     "path": "/v1/config/channels/{channel_id}/test",
     "response_model": "dict[str, typing.Any]"
    },
@@ -1410,7 +1410,7 @@
     ],
     "name": "_admin_redirect_to_web",
     "path": "/admin",
-    "response_model": null
+    "response_model": ""
    },
    {
     "auth": "public",
@@ -1420,7 +1420,7 @@
     ],
     "name": "_admin_redirect_to_web",
     "path": "/admin/",
-    "response_model": null
+    "response_model": ""
    },
    {
     "auth": "admin",
@@ -2068,7 +2068,7 @@
     "methods": [
      "POST"
     ],
-    "name": "test_channel",
+    "name": "check_channel",
     "path": "/v1/config/channels/{channel_id}/test",
     "response_model": "dict[str, typing.Any]"
    },
@@ -2753,7 +2753,7 @@
     ],
     "name": "_web_trailing_slash",
     "path": "/web",
-    "response_model": null
+    "response_model": ""
    },
    {
     "auth": "public",
@@ -2811,7 +2811,7 @@
     ],
     "name": "_admin_trailing_slash",
     "path": "/admin",
-    "response_model": null
+    "response_model": ""
    },
    {
     "auth": "public",
@@ -3466,7 +3466,7 @@
     "methods": [
      "POST"
     ],
-    "name": "test_channel",
+    "name": "check_channel",
     "path": "/v1/config/channels/{channel_id}/test",
     "response_model": "dict[str, typing.Any]"
    },
@@ -4151,7 +4151,7 @@
     ],
     "name": "_web_trailing_slash",
     "path": "/web",
-    "response_model": null
+    "response_model": ""
    },
    {
     "auth": "public",

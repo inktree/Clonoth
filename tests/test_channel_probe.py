@@ -16,7 +16,7 @@ from fastapi import HTTPException
 from engine import channel_probe
 from engine.channel_cooldown import DB_NAME, ChannelCooldowns
 from supervisor.config_store import ConfigStore
-from supervisor.api import check_channel
+from supervisor.routes.channels import check_channel
 from supervisor.types import ChannelTestIn
 
 SECRET = "sk-probe-secret-9876"

@@ -252,7 +252,7 @@ def main() -> None:
     # each Supervisor process. Workers used to start first and read the previous
     # process's token from data/.admin_token, so every protected request returned
     # 401 until the workers were restarted again.
-    from .admin_api import get_admin_token
+    from .auth import get_admin_token
     _admin_token_file = data_dir / ".admin_token"
     atomic_write_text(_admin_token_file, get_admin_token(), mode=0o600)
     _log(f"[supervisor] initialized admin token file before worker startup: {_admin_token_file}")
@@ -390,7 +390,7 @@ def main() -> None:
         access_log=access_log,
         log_config=_uvi_log_cfg,
         # [2026-07-17] Disable protocol-level WebSocket ping. Supervisor already
-        # sends app-level heartbeat every 30s (_WS_HEARTBEAT_SEC in api.py).
+        # sends app-level heartbeat every 30s (WS_HEARTBEAT_SEC in routes/_ws.py).
         # Uvicorn default (20s/20s) causes spurious disconnects under CPU load.
         ws_ping_interval=None,
         ws_ping_timeout=None,
