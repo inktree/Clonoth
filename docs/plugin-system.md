@@ -198,7 +198,7 @@ supervisor 进程（sync fire）：`on_inbound_message`、`on_schedule_tick`、`
 | `author` | 作者。 |
 | `handler_class` | 可选。hook handler 类名；配合 `hook_points` 构成自动发现模式。 |
 | `hook_points` | 可选。`[(hook点, 方法名)]` 列表，loader 自动注册。 |
-| `priority` | 可选。hook 执行优先级，缺省读实例的 `priority` 属性。 |
+| `priority` | 可选。hook 执行优先级，默认读实例的 `priority` 属性。 |
 | `wants_context` | 可选。为 true 时 handler 类构造收到 EngineContext；不声明则零参构造。 |
 | `tools` | 可选。工具声明列表，注册进 ToolRegistry。 |
 | `web` | 可选。前端贡献（panels/slots/annotators/styles），见后文。 |
@@ -394,7 +394,7 @@ def register(ctx) -> None:
 
 - `ctx.hooks`（拦截型）：HookRegistry，13 个 hook 点。通道语义集中在 `channels` dict（CHANNEL_SEMANTICS 表：execution 单主、result_override 按键合并、intercepted 或聚合、未知键默认 first），支持 stop_chain 断链。
 - `ctx.providers`（渠道型）：ProviderRegistry，模型后端注册。
-- `ctx.contributions`（声明型容器）：按名挂载 face，用 `get(name)` 取用。当前已挂载：`prompt_sections`（engine）、`routes`（supervisor）、`nodes`（engine + supervisor）。新增 face 不需要改框架，调用 `Contributions.mount(name, face)`。
+- `ctx.contributions`（声明型容器）：按名挂载 face，用 `get(name)` 取用。当前已挂载：`routes`（supervisor）、`prompt_sections`、`nodes`、`prompts`（engine + supervisor）。supervisor 挂 `prompt_sections` 是为了提示词预览走同一拼装入口：section render 必须只读（不写文件、不发请求），`sctx.preview` 为 true 时连命中记录这类内存副作用也不做；只属于 engine 的钩子、工具、门控请以 `tool_visibility` / `tools` face 是否存在来判断进程。新增 face 不需要改框架，调用 `Contributions.mount(name, face)`。
 
 ### nodes face（engine + supervisor 进程）
 
@@ -404,19 +404,26 @@ def register(ctx) -> None:
 # 命令式（register(ctx) 或 wants_context 的 handler 构造里）
 nodes = ctx.contributions.get("nodes")
 if nodes is not None:
-    nodes.register({"id": "my.node", "type": "ai", "name": "My Node", "prompt": "..."})
+    nodes.register({"id": "my.node", "type": "ai", "name": "My Node"})
+    prompts = ctx.contributions.get("prompts")
+    if prompts is not None:
+        prompts.register({"id": "my.node", "entries": [{"id": "main", "content": "..."}, {"slot": "history"}]})
 
 # 声明式（PLUGIN_META）
 PLUGIN_META = {
     ...,
     "nodes": [
-        {"id": "my.node", "type": "ai", "name": "My Node", "prompt": "..."},
-        {"file": "nodes/other.yaml"},   # 包内文件引用，id 缺省取文件名
+        {"id": "my.node", "type": "ai", "name": "My Node"},
+        {"file": "nodes/other.yaml"},   # 包内文件引用，id 默认取文件名
+    ],
+    "prompts": [
+        {"file": "prompts/my.node.yaml"},   # 提示词预设，格式同 config/prompts/<id>.yaml
     ],
 }
 ```
 
-- 声明 dict 与节点 YAML 同构（kind/type/name/prompt/tool_access/...），解析复用 `load_node` 同一条路径。
+- 声明 dict 与节点 YAML 同构（kind/type/name/preset/tool_access/...），解析复用 `load_node` 同一条路径。节点不含 `prompt`：提示词由同 id（或 `preset` 指定）的预设提供。
+- `prompts` face 同构：`PLUGIN_META.prompts` 声明的预设优先于 `config/prompts/`，只读，卸载插件即回落；格式与校验见 [configuration.md](configuration.md)「提示词预设」（`engine/prompt_presets.py`）。插件要提供可编辑的静态文本时，提供片段模板（`config/prompts/fragments/*.example.md`）给预设引用，不做成 prompt section。自己拼装请求的插件（如 draw 接管 `draw.novelai_planner`）用 `register_target(name, spec, preview=…)` 注册预设 target（两个进程都注册），预设与片段仍是同一套存储与接口，插件只按 target 的槽位拼装；插件若有自己的可视化编辑器，在 spec 里声明 `editor: {plugin, panel, view, label}`，主「提示词」页就只列出并跳转到该面板视图，不再提供第二个编辑器（draw 的「提示词模板」页即如此，见 configuration.md「插件 target」）。
 - 同 id 声明压过内核默认与用户文件；两个不同插件声明同 id 拒绝（与 routes face 冲突策略一致），同插件重声明（重载）替换。
 - 声明损坏（解析失败）时回退文件来源并告警，不会静默摧毁同名节点。
 - 消费端：`load_node`（dispatch/task_router）、runner 的 switch_node 发现与节点信息缓存（按注册表版本号失效）、supervisor `/v1/admin/config/nodes` 清单（source 标记 `plugin`，附带声明者插件名）。

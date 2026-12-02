@@ -25,6 +25,7 @@ import { errorText, notify } from '../../../store/toastStore';
 import { inferToolRisk, riskClassName, riskLabel } from '../../../utils/toolRisk';
 import { YamlEditor } from '../../common';
 import { NodeModelCard } from '../pages/NodeModelCard';
+import { openPromptsPage } from '../pages/promptsRoute';
 
 const PanelShell = ({ title, eyebrow, children }: { title: string; eyebrow?: string; children: ReactNode }) => (
   <section className="flex h-full min-h-0 flex-col overflow-y-auto p-3">
@@ -59,7 +60,7 @@ const EMPTY_NODE_CONFIG_FORM: NodeConfigFormState = {
   tool_access_mode: 'all',
   tool_access_allowText: '',
   tool_access_denyText: '',
-  prompt: '',
+  preset: '',
 };
 
 export const SystemSettingsRightPanel = () => {
@@ -271,10 +272,15 @@ export const AgentsSettingsRightPanel = () => {
                   <span>持久化</span>
                   <input checked={nodeConfigForm.persistent} onChange={(event) => updateNodeConfigForm({ persistent: event.target.checked })} type="checkbox" />
                 </label>
-                <label className="block">
-                  <span className={STRUCTURED_LABEL_CLASS}>系统提示词</span>
-                  <textarea className={`${STRUCTURED_INPUT_CLASS} min-h-[12rem]`} onChange={(event) => updateNodeConfigForm({ prompt: event.target.value })} rows={12} value={nodeConfigForm.prompt} />
-                </label>
+                {nodeConfigForm.type === 'ai' && (
+                  <div className="block">
+                    <span className={STRUCTURED_LABEL_CLASS}>系统提示词</span>
+                    <p className="flex flex-wrap items-center gap-2 border border-[var(--duties-border)] bg-[var(--duties-bg)] p-2 text-[var(--duties-secondary)]">
+                      <span>当前预设：<span className="font-mono text-[var(--duties-text)]">{nodeConfigForm.preset || nodeConfigForm.id}</span></span>
+                      <button className="underline hover:text-[var(--duties-text)]" onClick={() => openPromptsPage(nodeConfigForm.preset || nodeConfigForm.id)} type="button">（切换 / 编辑）</button>
+                    </p>
+                  </div>
+                )}
                 <label className="block">
                   <span className={STRUCTURED_LABEL_CLASS}>委派目标，使用英文逗号分隔</span>
                   <input className={STRUCTURED_INPUT_CLASS} onChange={(event) => updateNodeConfigForm({ delegate_targetsText: event.target.value })} value={nodeConfigForm.delegate_targetsText} />

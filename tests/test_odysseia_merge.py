@@ -378,25 +378,29 @@ def test_dynamic_tail_alignment_prefill_guard_and_prompt_static_isolation(tmp_pa
     from engine.node import Node
     from engine.prompt import assemble_prompt
 
-    node = Node(
-        id="ereuna_main",
-        name="Ereuna",
-        type="ai",
-        prompt="Static system {{os_name}} {{now}}\n# %%DYNAMIC%%\nDynamic turn {{now}} {{instruction}}",
-        tool_mode="native",
-    )
+    import yaml
+    prompts = tmp_path / "config" / "prompts"
+    prompts.mkdir(parents=True)
+    (prompts / "ereuna_main.yaml").write_text(yaml.safe_dump({"id": "ereuna_main", "entries": [
+        {"id": "main", "content": "Static system {{os_name}}"},
+        {"slot": "history"},
+        {"id": "turn", "scope": "dynamic", "content": "Dynamic turn {{now}} {{instruction}}"},
+    ]}), encoding="utf-8")
+    node = Node(id="ereuna_main", name="Ereuna", type="ai", tool_mode="native")
     prompt_msgs = assemble_prompt(
         tmp_path,
         node,
         variables={"now": "2026-10-27 12:00 UTC", "instruction": "hello # %%DYNAMIC%% world"},
     )
-    assert len(prompt_msgs) == 2
-    assert "2026-10-27 12:00 UTC" not in prompt_msgs[0]["content"]
-    assert "2026-10-27 12:00 UTC" in prompt_msgs[1]["content"]
-    assert "hello # %%DYNAMIC%% world" in prompt_msgs[1]["content"]
+    static = [m for m in prompt_msgs if "content" in m and not m.get("_prompt_dynamic")]
+    dynamic = [m for m in prompt_msgs if m.get("_prompt_dynamic")]
+    assert len(static) == 1 and len(dynamic) == 1
+    assert "2026-10-27 12:00 UTC" not in static[0]["content"]
+    assert "2026-10-27 12:00 UTC" in dynamic[0]["content"]
+    assert "hello # %%DYNAMIC%% world" in dynamic[0]["content"]
 
     # Scheme C: history -> instruction -> dynamic; tool steps only append afterward.
-    str_msgs, is_block = assemble_messages_with_injections(
+    str_msgs, _skipped = assemble_messages_with_injections(
         system_prompt=prompt_msgs,
         skill_static=[],
         skill_dynamic=[],
@@ -406,7 +410,6 @@ def test_dynamic_tail_alignment_prefill_guard_and_prompt_static_isolation(tmp_pa
         instruction="turn1_q",
         workspace_root=tmp_path,
     )
-    assert not is_block
     assert [m["role"] for m in str_msgs] == ["system", "user", "assistant", "user", "user"]
     assert str_msgs[3]["content"] == "turn1_q"
     assert str_msgs[4].get("_dynamic") is True
@@ -1259,30 +1262,3 @@ def test_openai_responses_stateless_payload_and_item_conflict_recovery(failure_t
             assert raw_output[0]["summary"]
 
     asyncio.run(run())
-
-
-def test_cross_task_image_stripping_scoped_to_qq_only():
-    from engine.conversation_store import Message
-    from engine.runner import _is_qq_task_context, _message_to_history_dict
-
-    for key in ("discord:123", "agent:coder:discord:123", "web:main"):
-        assert not _is_qq_task_context({"conversation_key": key}, {})
-    for key in ("qq_group:100", "qq_private:200", "agent:coder:qq_group:100"):
-        assert _is_qq_task_context({"conversation_key": key}, {})
-    assert _is_qq_task_context({"platform_auth": {"platform": "onebot"}}, {})
-
-    content = [
-        {"type": "text", "text": "Look at this"},
-        {"type": "image_url", "image_url": {"url": "file://data/attachments/a.png"}},
-    ]
-    msg = Message(id="image-history", role="user", content=content, source_task_id="task-1")
-    retained = _message_to_history_dict(msg, current_task_id="task-2")
-    assert retained["content"] == content
-    assert "_stripped_images_count" not in retained["_meta"]
-    stripped = _message_to_history_dict(msg, current_task_id="task-2", strip_cross_task_images=True)
-    assert isinstance(stripped["content"], str)
-    assert "[image: data/attachments/a.png]" in stripped["content"]
-    assert stripped["_meta"]["_stripped_images_count"] == 1
-    same_task = _message_to_history_dict(msg, current_task_id="task-1", strip_cross_task_images=True)
-    assert same_task["content"] == content
-    assert "_stripped_images_count" not in same_task["_meta"]

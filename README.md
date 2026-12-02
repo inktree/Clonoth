@@ -109,6 +109,7 @@ OPENAI_MODEL=gpt-4o-mini
 mkdir -p data
 cp config.example.yaml data/config.yaml
 cp policy.example.yaml data/policy.yaml
+cp config/prompts/fragments/persona.example.md config/prompts/fragments/persona.md   # QQ 机器人人设；不复制则直接用模板
 ```
 
 三份配置文件的职责：
@@ -117,6 +118,7 @@ cp policy.example.yaml data/policy.yaml
 - **`data/config.yaml`**：Provider 选择、模型、base URL。支持 `${ENV_VAR}` 引用环境变量。不提交到仓库。
 - **`data/policy.yaml`**：安全策略（文件读写权限、命令执行审批规则）。
 - **`config/runtime.yaml`**：Engine 运行时参数（步数限制、上下文压缩阈值、worker 数量等）。可提交到仓库。
+- **`config/prompts/fragments/persona.md`**：QQ 机器人人设片段，由 `qq.orchestrator` 预设的 `persona` 条目引用。不提交到仓库；缺失时自动使用模板 `persona.example.md`。节点提示词都在 `config/prompts/` 的预设里（规则见 [docs/configuration.md](docs/configuration.md)「提示词预设」）。
 
 `data/config.yaml` 默认通过 `${OPENAI_BASE_URL}` 等引用 `.env` 中的变量，通常无需额外编辑。
 
@@ -161,20 +163,25 @@ cp .env.example .env && \
 mkdir -p data && \
 ( test -f data/config.yaml || cp config.example.yaml data/config.yaml ) && \
 ( test -f data/policy.yaml || cp policy.example.yaml data/policy.yaml ) && \
+( test -f config/prompts/fragments/persona.md || cp config/prompts/fragments/persona.example.md config/prompts/fragments/persona.md ) && \
 ( cd adapters/web/frontend && npm ci && npm run build ) && \
 echo "编辑 .env 填入 API Key，然后运行 python main.py"
 ```
 
-### 7. 运行测试
+### 7. 运行测试与自检
 
 ```bash
 python -m pip install -r requirements-dev.txt
 
-# 后端测试；结果写到 test-results/check-<时间戳>/，只保留最近 5 次；改了前端时在开发机加 --with-frontend
+# 推送前门禁：后端测试 + 节点/配置自检（以入库的 config.example.yaml 为配置）
+# 结果写到 test-results/check-<时间戳>/，只保留最近 5 次；改了前端时在开发机加 --with-frontend
 python scripts/check.py
 
 # 只跑部分测试
 python scripts/check.py --suite backend tests/test_hooks.py
+
+# 部署或改完配置后离线自检（查本机 data/config.yaml、节点、委派目标与渠道引用）
+python scripts/doctor.py
 ```
 
 测试离线运行：`tests/conftest.py` 清理 `CLONOTH_*`、`OPENAI_*` 等环境变量，禁止测试进程及其 Python 子进程连接本机以外地址和服务端口（8765、18080，可用 `CLONOTH_TEST_FORBIDDEN_PORTS` 追加）。确需外网的测试标 `@pytest.mark.allow_network`，只在 `CLONOTH_TEST_NETWORK=1` 时运行。

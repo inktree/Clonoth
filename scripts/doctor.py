@@ -194,6 +194,8 @@ def _load_plugins(report: Report, root: Path, capture: _ErrorLogCapture) -> None
     ctx = EngineContext(hooks=registry)
     ctx.contributions.mount("routes", PluginRoutesFace())
     ctx.contributions.mount("nodes", PluginNodesFace())
+    from engine.faces.prompts import PluginPromptsFace
+    ctx.contributions.mount("prompts", PluginPromptsFace())
     auto_discover_and_register(registry, context=ctx)
     for message in capture.messages:
         report.add("plugins.builtin", "error", message)
@@ -246,6 +248,43 @@ def check_nodes(report: Report, root: Path) -> dict[str, Any]:
         logging.getLogger().removeHandler(capture)
     report.add("nodes", "ok", f"{len(nodes)} 个节点可加载")
     return nodes
+
+
+def check_presets(report: Report, root: Path, nodes: dict[str, Any]) -> None:
+    """AI 节点绑定的提示词预设：用引擎同一套解析与渲染（engine.prompt.assemble_prompt）。
+
+    预设或片段缺失、校验失败报 error；片段用模板代替报 warn；config/nodes 下残留的
+    旧 include 片段（_*.md）报 error 并指向迁移脚本。
+    """
+    from engine.node import Node
+    from engine.prompt import assemble_prompt, node_preset_id
+    from engine.prompt_presets import MIGRATE_HINT, TARGET_NODE, PresetError, load_preset, node_target, resolve_fragment
+
+    leftovers = sorted(p.name for p in (root / "config" / "nodes").glob("_*.md"))
+    if leftovers:
+        report.add("prompts.legacy", "error", f"config/nodes 下仍有旧 include 片段 {leftovers}：{MIGRATE_HINT}")
+    from_template: dict[str, tuple[Any, list[str]]] = {}
+    for nid, node in sorted(nodes.items()):
+        if not isinstance(node, Node) or node.type != "ai":
+            continue
+        pid = node_preset_id(node)
+        try:
+            preset = load_preset(root, pid)
+            if preset.target != node_target(nid):
+                raise PresetError(f"预设 {pid} 的 target 是 {preset.target}，节点 {nid} 需要 {node_target(nid)}")
+            if preset.target == TARGET_NODE:
+                assemble_prompt(root, node, preset=preset)
+            resolved = [(name, resolve_fragment(root, name)) for name in preset.fragment_names()]
+        except PresetError as exc:
+            report.add(f"nodes.{nid}.preset", "error", str(exc))
+            continue
+        for name, res in resolved:
+            if res.from_template:
+                from_template.setdefault(name, (res, []))[1].append(nid)
+    for name, (res, users) in sorted(from_template.items()):
+        report.add(f"prompts.fragments.{name}", "warn",
+                   f"{res.requested.relative_to(root.resolve()).as_posix()} 不存在，使用模板 "
+                   f"{res.path.relative_to(root.resolve()).as_posix()}（引用方：{', '.join(users)}）")
 
 
 def check_delegates(report: Report, root: Path, nodes: dict[str, Any]) -> None:
@@ -318,6 +357,7 @@ def run(root: Path, config_path: Path) -> Report:
         return report
     cfg = check_config(report, root, config_path)
     nodes = check_nodes(report, root)
+    check_presets(report, root, nodes)
     check_delegates(report, root, nodes)
     check_channels(report, cfg, nodes)
     check_frontend(report, root)

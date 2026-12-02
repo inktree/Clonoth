@@ -294,30 +294,7 @@ def _wrap_stored_inbound_callback(content: Any, *, message_type: str, meta: dict
     return content
 
 
-def _is_qq_task_context(task_context: dict[str, Any], runtime_cfg: dict[str, Any]) -> bool:
-    """Return True for QQ / OneBot conversations (including dispatched child tasks)."""
-    auth = task_context.get("platform_auth") if isinstance(task_context.get("platform_auth"), dict) else {}
-    hints = task_context.get("route_hints") if isinstance(task_context.get("route_hints"), dict) else {}
-    platform = str(auth.get("platform") or hints.get("platform") or "").strip().lower()
-    if platform in {"qq", "onebot"}:
-        return True
-    conv_key = str(
-        task_context.get("route_conversation_key")
-        or task_context.get("conversation_key")
-        or ""
-    ).strip()
-    from engine.builtin.knowledge_inject import isolated_conversation_key
-
-    isolated_key = isolated_conversation_key(conv_key, runtime_cfg)
-    return isolated_key.startswith("qq_") or conv_key.startswith("qq_")
-
-
-def _message_to_history_dict(
-    msg: Message,
-    *,
-    current_task_id: str = "",
-    strip_cross_task_images: bool = False,
-) -> dict[str, Any]:
+def _message_to_history_dict(msg: Message, *, current_task_id: str = "") -> dict[str, Any]:
     """将 ConversationStore 的 Message 转为 runner 期望的 history dict 格式。
 
     Child Session 隔离（Phase B）：从 child session JSONL 加载的 Message 对象
@@ -331,10 +308,16 @@ def _message_to_history_dict(
     if msg.id:
         d["id"] = msg.id
     _meta = dict(msg.meta) if msg.meta else {}
-    # QQ / OneBot history uses path annotations across tasks, avoiding repeated
-    # safety-filter failures and unrelated image tokens. Other platforms retain
-    # the original image blocks and their stable prefix across turns.
-    if strip_cross_task_images and isinstance(d["content"], list) and msg.source_task_id != current_task_id:
+    # [2026-11-07] Images are task-scoped: a user message keeps its image blocks
+    # only inside the task that received it (the current message, a quoted image
+    # the adapter re-attached, or a preempt injected into the running task).
+    # Later tasks see the path annotation instead and call read_media when they
+    # need another look. Why: re-sending every historical image made one image
+    # rejected by a provider safety filter fail every following request in the
+    # session, and wasted image tokens on unrelated turns. The prefix changes
+    # once, at the boundary between the previous task and this one; everything
+    # before that boundary stays byte-identical across tasks.
+    if isinstance(d["content"], list) and msg.source_task_id != current_task_id:
         _image_count = sum(
             1 for p in d["content"] if isinstance(p, dict) and p.get("type") == "image_url"
         )
@@ -356,8 +339,6 @@ def _message_to_history_dict(
         d["message_type"] = MessageType.DYNAMIC_CONTEXT
         _meta["_dynamic"] = True
         _meta["message_type"] = MessageType.DYNAMIC_CONTEXT
-        if _meta.get("_workspace_context"):
-            d["_workspace_context"] = True
     if _meta:
         d["_meta"] = _meta
     if msg.tool_calls:
@@ -370,6 +351,16 @@ def _message_to_history_dict(
     if msg.name:
         d["name"] = msg.name
     return d
+
+
+def session_history(stored: list[Message], *, current_task_id: str = "") -> list[dict[str, Any]]:
+    """会话 JSONL 的消息 → 拼装用的 history（主会话、子会话与提示词预览共用这一条路）。
+
+    去掉 system 行；先清理结构化控制流（true native 的 tool_calls / role=tool finish），
+    再剥尾部 fake-native 伪工具文本 marker，使主会话与子会话的历史恢复语义一致。
+    """
+    history = [_message_to_history_dict(m, current_task_id=current_task_id) for m in stored if m.role != "system"]
+    return _strip_trailing_pseudo_call(sanitize_control_tool_history(history))
 
 
 def _strip_trailing_pseudo_call(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -993,7 +984,6 @@ async def _run_node_task(
     # 加载 history，与 child session 同源；_persist_ctx 不写 snapshot。
     # flag 关闭时回退到旧 snapshot 机制（context_ref + load_context_snapshot）。
     _runtime_cfg_main = load_runtime_config(ws_root)
-    _strip_historical_images = _is_qq_task_context(rctx.task_context, _runtime_cfg_main)
     _main_conv_enabled = bool(
         _runtime_cfg_main.get("engine", {}).get("child_session", {}).get("main_session_enabled", True)
     )
@@ -1008,17 +998,7 @@ async def _run_node_task(
 
         # Resume uses the child's own durable history, just like the main session.
         stored = _conv_store.load(child_session_id)
-        history = [
-            _message_to_history_dict(
-                m,
-                current_task_id=task_id,
-                strip_cross_task_images=_strip_historical_images,
-            )
-            for m in stored
-            if m.role != "system"
-        ]
-        history = sanitize_control_tool_history(history)
-        history = _strip_trailing_pseudo_call(history)
+        history = session_history(stored, current_task_id=task_id)
         # child session 模式不使用 context_ref（让 ai_step 重建 system prompt）
         context_ref = ""
     elif _main_conv_enabled:
@@ -1031,22 +1011,7 @@ async def _run_node_task(
         # 此时 context_ref 为空，ai_step 会走 assemble_initial_messages，需要 history 不为空。
         if use_context:
             stored = _conv_store.load(session_id)
-            history = [
-                _message_to_history_dict(
-                    m,
-                    current_task_id=task_id,
-                    strip_cross_task_images=_strip_historical_images,
-                )
-                for m in stored
-                if m.role != "system"
-            ]
-            # 剥离尾部伪工具（finish/dispatch 等），同 child session 路径处理
-            # [2026-05-07] 先执行结构化控制流清理，覆盖 true native 中非文本化的 finish 记录。
-            # 原因：旧 _strip_trailing_pseudo_call 只能处理 fake-native 文本 marker。
-            # 做法：sanitize_control_tool_history 处理 tool_calls/role=tool，再调用旧兼容函数。
-            # 目的：主会话与子会话的历史恢复语义一致。
-            history = sanitize_control_tool_history(history)
-            history = _strip_trailing_pseudo_call(history)
+            history = session_history(stored, current_task_id=task_id)
             # 仅新 inbound（非 resume）需要 pop 尾部重复 instruction：
             # shadow_write 会在本轮再次写入 user 消息，若 JSONL 里上一条就是本轮 instruction，
             # 则要 pop 掉，避免 assemble_initial_messages 再次追加造成重复。

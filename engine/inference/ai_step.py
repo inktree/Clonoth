@@ -26,6 +26,7 @@ from .async_tools import _execute_registry_tool_with_span, _snapshot_tool_contex
 
 from ..context_store import load_context_snapshot
 from ..attachments import build_multimodal_content
+from ..prompt_segments import restore_segments, whole
 # Phase 1 (Session Conversation Store): 导入 Message 模型用于影子写入。
 # ai_step 在每次 append assistant/tool_result 消息后，best-effort 写入 ConversationStore。
 from ..conversation_store import Message, MessageType, is_dynamic_context
@@ -1156,6 +1157,8 @@ async def run_ai_node(
     # fresh thin face per ai_step call shares the same declarations.
     from engine.faces.nodes import PluginNodesFace
     _engine_ctx.contributions.mount("nodes", PluginNodesFace())
+    from engine.faces.prompts import PluginPromptsFace
+    _engine_ctx.contributions.mount("prompts", PluginPromptsFace())
     auto_discover_and_register(hook_registry, tool_registry=registry, context=_engine_ctx)
     # Phase 3 External Hook Plugins：每次进入 AI 节点时扫描工作区 plugins/。
     # 原因：用户需要在不修改 engine 源码的情况下添加自定义 handler。
@@ -1175,7 +1178,6 @@ async def run_ai_node(
 
     # ---- 恢复或新建消息历史 ----
     step_count = 0
-    _is_block_mode = False
     system_prompt: list[dict[str, Any]] = []
     # Phase 3 Hook System：初始组装只生成不含知识注入的 prompt 骨架。
     # Why: inference core should know only the hook point, not concrete knowledge
@@ -1199,7 +1201,7 @@ async def run_ai_node(
         # Cache-Warm Fork: reuse parent's exact pre-history + conversation history prefix
         # These dynamic rows are now part of the frozen parent history prefix;
         # do not relocate them past the new worker instruction on its first call.
-        messages = [dict(message) for message in _fork_snap_data["messages"]]
+        messages = restore_segments([dict(message) for message in _fork_snap_data["messages"]])
         for message in messages:
             message.pop("_dynamic", None)
         _worker_task_prompt = (
@@ -1210,16 +1212,17 @@ async def run_ai_node(
             f"Task Instruction:\n{instruction}"
         )
         if attachments:
-            messages.append({"role": "user", "content": build_multimodal_content(_worker_task_prompt, attachments, workspace_root=rctx.workspace_root)})
+            messages.append(whole({"role": "user", "content": build_multimodal_content(_worker_task_prompt, attachments, workspace_root=rctx.workspace_root)},
+                                  "turn_input", label="子任务指令", owner="cache_warm_fork", ref={"attachment": True}))
         else:
-            messages.append({"role": "user", "content": _worker_task_prompt})
+            messages.append(whole({"role": "user", "content": _worker_task_prompt}, "turn_input", label="子任务指令", owner="cache_warm_fork"))
         if isinstance(_fork_snap_data.get("openai_tools"), list):
             _cache_warm_fork_tools = list(_fork_snap_data["openai_tools"])
     elif snapshot and isinstance(snapshot.get("messages"), list):
-        messages = list(snapshot.get("messages") or [])
+        messages = restore_segments(list(snapshot.get("messages") or []))
         step_count = int(snapshot.get("step_count") or 0)
     else:
-        messages, _is_block_mode, system_prompt = assemble_initial_messages(
+        _assembly = assemble_initial_messages(
             workspace_root=rctx.workspace_root,
             runtime_cfg=runtime_cfg,
             node=node,
@@ -1229,7 +1232,9 @@ async def run_ai_node(
             session_id=rctx.session_id,
             attachments=attachments,
             workspace_name=rctx.workspace_name,
+            workspace=rctx.workspace,
         )
+        messages, system_prompt = _assembly.messages, _assembly.system_prompt
         if resume_data and not instruction:
             messages = [message for message in messages if not (is_dynamic_context(message) and not message.get("id") and not message.get("_persisted_dynamic"))]
         _assembled_fresh = True
@@ -1301,7 +1306,7 @@ async def run_ai_node(
         rctx=rctx, node=node, provider=provider, registry=registry,
         run_id=run_id, context_ref=context_ref, runtime_cfg=runtime_cfg,
         streaming=streaming, messages=messages, system_prompt=system_prompt,
-        is_block_mode=_is_block_mode, openai_tools=openai_tools, history=history,
+        openai_tools=openai_tools, history=history,
         collected_attachments=collected_attachments,
         tool_produced_attachments=_tool_produced_attachments,
         formatter=formatter, allowed_real_tools=_allowed_real_tools,
@@ -1325,9 +1330,9 @@ async def run_ai_node(
         if not has_current_task_anchor(ls.messages, rctx.task_id):
             rebuild_dynamic_context(
                 ls.messages, workspace_root=rctx.workspace_root, node=node, runtime_cfg=runtime_cfg,
-                instruction=rctx.user_text or instruction, is_block_mode=_is_block_mode,
+                instruction=rctx.user_text or instruction,
                 system_prompt=system_prompt, session_id=rctx.session_id,
-                workspace_name=rctx.workspace_name, task_context=rctx.task_context,
+                workspace_name=rctx.workspace_name, task_context=rctx.task_context, workspace=rctx.workspace,
             )
 
     _persist_dynamic_messages(ls)

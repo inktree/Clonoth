@@ -790,7 +790,7 @@ def _tool_memory_ns(ctx: Any) -> str:
     """Namespace for memory tools, from the ToolContext."""
     from clonoth_runtime import load_runtime_config
 
-    _ns_extra = getattr(ctx, "node_extra", None) or getattr(ctx, "_node_extra", None) or {}
+    _ns_extra = getattr(ctx, "_node_extra", None) or {}
     _ctx_node_id = ctx.node_id or getattr(ctx, "_node_id", "") or ""
     try:
         _cfg = load_runtime_config(ctx.workspace_root)
@@ -1208,8 +1208,11 @@ def _classify_and_match_entries(
     *,
     instruction_text: str = "",
     history: list[dict[str, Any]] | None = None,
+    record_hits: bool = True,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Classify entries and run keyword activation with multi-concept co-occurrence filtering."""
+    """Classify entries and run keyword activation with multi-concept co-occurrence filtering.
+
+    record_hits=False（提示词预览）只计算命中，不写 last_hit 缓存。"""
     buckets = _new_buckets()
     aliases = load_keyword_aliases(workspace_root)
     pending_memory_hits: list[tuple[dict[str, Any], set[str]]] = []
@@ -1279,7 +1282,7 @@ def _classify_and_match_entries(
         buckets["memory_active"].append(entry)
         matched_memories.append(entry)
 
-    if matched_memories:
+    if matched_memories and record_hits:
         _record_hits(workspace_root, matched_memories)
 
     return buckets
@@ -1571,6 +1574,7 @@ def build_knowledge_messages(
     knowledge_max_budget_chars: int = 0,
     skill_inline_max_chars: int = 6000,
     memory_inline_max_chars: int = 2000,
+    record_hits: bool = True,
 ) -> tuple[list[dict[str, str]], list[dict[str, str]], list[dict[str, str]], list[dict[str, str]]]:
     """Build skill and memory messages from already-normalized entries."""
     # Why: build_knowledge_context and legacy wrappers need the same pipeline.
@@ -1592,6 +1596,7 @@ def build_knowledge_messages(
         filtered_entries,
         instruction_text=instruction_text,
         history=history,
+        record_hits=record_hits,
     )
     _sort_render_buckets(buckets)
 
@@ -1634,6 +1639,7 @@ def build_knowledge_context(
     *,
     skill_inline_max_chars: int = 6000,
     memory_inline_max_chars: int = 2000,
+    record_hits: bool = True,
 ) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
     """Return ``(skill_static, skill_dynamic, memory_static, memory_dynamic)``.
 
@@ -1728,6 +1734,7 @@ def build_knowledge_context(
         knowledge_max_budget_chars=get_int(safe_runtime_cfg, "knowledge.max_budget_chars", 0, min_value=0),
         skill_inline_max_chars=get_int(safe_runtime_cfg, "skills.inline_max_chars", skill_inline_max_chars, min_value=0),
         memory_inline_max_chars=get_int(safe_runtime_cfg, "memory.inline_max_chars", memory_inline_max_chars, min_value=0),
+        record_hits=record_hits,
     )
 
 
@@ -2995,6 +3002,7 @@ class KnowledgeInjector:
             sctx.instruction,
             id(sctx.history),
             len(sctx.history),
+            bool(sctx.preview),
         )
         if self._cache_key == key and self._cache_val is not None:
             return self._cache_val
@@ -3005,6 +3013,7 @@ class KnowledgeInjector:
             sctx.history,
             sctx.runtime_cfg,
             task_context={**(sctx.task_context or {}), "workspace_name": sctx.workspace_name},
+            record_hits=not sctx.preview,
         )
         self._cache_key = key
         self._cache_val = result

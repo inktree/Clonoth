@@ -83,8 +83,8 @@ Inbound message → Supervisor creates Task → Engine executes Node → Tool ca
 
 | Path | Purpose |
 |---|---|
-| `main.py` | Entry point |
-| `clonoth_runtime.py` | Runtime bootstrap (Supervisor → Engine) |
+| `main.py` | Entry point (launcher; restarts Supervisor on exit code 75) |
+| `clonoth_runtime.py` | Runtime config loading (`config/runtime.yaml`) |
 | `supervisor/task_router.py` | Core task routing, completion handling, turn summary triggering |
 | `supervisor/task_store.py` | Task persistence, session management, inbound dispatch |
 | `supervisor/api.py` | HTTP API endpoints (admin, inbound, tasks) |
@@ -95,7 +95,8 @@ Inbound message → Supervisor creates Task → Engine executes Node → Tool ca
 | `engine/turn_summary.py` | Turn-level summarization |
 | `engine/conversation_store.py` | Conversation JSONL read/write |
 | `engine/hooks/registry.py` | Hook registration and dispatch |
-| `providers/llm_call.py` | Unified LLM call with retry/fallback |
+| `engine/inference/llm_call.py` | Unified LLM call with retry (fallback via `engine/builtin/fallback_provider.py`) |
+| `clonoth_channels.py` | Channel scheme: channels, role slots, node models, per-role fallbacks (main / image / image_gpt) |
 | `config/nodes/*.yaml` | Node definitions (model, tools, personality) |
 | `data/config.yaml` | Runtime configuration |
 | `data/policy.yaml` | Approval and security policies |
@@ -147,7 +148,7 @@ Create `tools/<name>.py` with JSON stdin/stdout protocol. Or use `create_or_upda
 
 ### New Node
 
-Create `config/nodes/<name>.yaml` with required fields: `id`, `name`, `description`, `system_prompt`. Optional: `model`, `provider`, `tool_access`, `persistent`, `memory_book`.
+Create `config/nodes/<name>.yaml` with required fields: `id`, `name`, `description`, `type`. Optional: `tool_access`, `persistent`, `memory_book`, `preset`. The model is chosen in the settings node editor (`data/config.yaml` `node_models`). The system prompt lives in a prompt preset `config/prompts/<name>.yaml` (private) / `<name>.example.yaml` (shipped template), bound by node id or `preset: <id>`; nodes must not carry a `prompt` field (loading fails and points to `scripts/migrate_prompts_to_presets.py`). Shared text goes in fragments `config/prompts/fragments/<name>.md` referenced by `fragment:` entries. See docs/configuration.md "提示词预设".
 
 ### New Hook Plugin
 
