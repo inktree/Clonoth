@@ -135,6 +135,12 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
         # supervisor node list and switch-node discovery in this process.
         from engine.faces.nodes import PluginNodesFace
         _supervisor_ctx.contributions.mount("nodes", PluginNodesFace())
+        from engine.faces.prompts import PluginPromptsFace
+        _supervisor_ctx.contributions.mount("prompts", PluginPromptsFace())
+        # 提示词预览（supervisor/routes/prompts.py）在本进程调用引擎的唯一拼装入口，
+        # 所以这里也挂 prompt_sections：插件在两个进程注册同一批只读 render。
+        from engine.faces.prompt_sections import prompt_section_registry
+        _supervisor_ctx.contributions.mount("prompt_sections", prompt_section_registry)
         _builtin_handlers = auto_discover_and_register(self.hook_registry, context=_supervisor_ctx)
         # Why: the Clonoth runtime may temporarily run with a reduced built-in
         # handler set while features are being rolled out. How: keep optional
@@ -753,14 +759,25 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
         elif session_id and not target:
             self.session_entry_overrides.pop(session_id, None)
 
-    def _is_switchable_entry_node(self, node_id: str) -> bool:
-        """Use node metadata rather than deployment-specific node ID lists."""
+    def entry_node_error(self, node_id: str) -> str:
+        """指定会话入口节点的唯一校验规则；返回空串表示可用，否则是拒绝原因。
+
+        switch_node 与外部入站（/v1/inbound 非委派消息、定时任务）都调用它。规则只看
+        节点元数据，不按部署里的节点 id 列表：system.* 是内部节点；声明
+        ``switchable: false`` 的节点只能被委派调用；节点必须存在。委派（dispatch）本身
+        由调用方精确指定子节点，不走这里。
+        """
         from engine.node import load_node
 
-        if node_id.startswith("system."):
-            return False
-        node = load_node(self.workspace_root, node_id)
-        return node is None or node.extra.get("switchable", True) is not False
+        nid = (node_id or "").strip()
+        if nid.startswith("system."):
+            return f"node '{nid}' is a system node and cannot be used as session entry"
+        node = load_node(self.workspace_root, nid)
+        if node is None:
+            return f"node '{nid}' not found"
+        if node.extra.get("switchable", True) is False:
+            return f"node '{nid}' is an internal/child node (switchable: false) and cannot be used as session entry"
+        return ""
 
     def switch_session_node(self, session_id: str, target_node_id: str) -> dict[str, Any]:
         """设置或清除 session 级入口节点覆盖。"""
@@ -778,8 +795,10 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
             if route_sid not in self.sessions:
                 return {"ok": False, "error": "session not found"}
             default_node = self._default_entry_node()
-            if target and not self._is_switchable_entry_node(target):
-                return {"ok": False, "error": f"node '{target}' is an internal/child node and cannot be used as session entry"}
+            if target:
+                error = self.entry_node_error(target)
+                if error:
+                    return {"ok": False, "error": error}
             if target and target != default_node:
                 self.session_entry_overrides[route_sid] = target
                 self.session_last_entry_node[route_sid] = target
@@ -1687,9 +1706,6 @@ class SupervisorState(SessionMixin, TaskStoreMixin, TaskRouterMixin):
     # ------------------------------------------------------------------ #
     #  Admin / 杂项
     # ------------------------------------------------------------------ #
-
-    def list_events(self, *, session_id: str, after_seq: int) -> list[dict[str, Any]]:
-        return self.eventlog.list_events(session_id=session_id, after_seq=after_seq)
 
     def admin_state(self) -> AdminStateOut:
         approval_counts = {s.value: 0 for s in ApprovalStatus}

@@ -107,7 +107,7 @@ Hook 的目标是把推理循环中的横切逻辑移出 `engine/inference/ai_st
 | `before_step` | `loop_state`、`step_count` |
 | `before_tool_call` | 整轮检查时有 `pseudo_calls`、`real_tool_calls`；单个真实工具检查时有 `real_tool_calls` |
 | `after_tool_call` | `loop_state`、`tool_result`、`tool_attachments` |
-| `after_llm_call` | `loop_state` |
+| `after_llm_call` | `loop_state`、`call_provider(provider, messages=None, reason="")`（发一次替代请求，复用格式转换、请求 ID、流式、取消与抢占；`reason` 写入审计 `replace_reason`，也是被它替代的请求的作废原因） |
 | `before_response` | `loop_state` |
 | `on_task_end` | `loop_state`、`step_count`、`task_action` |
 | `on_task_error` | `loop_state`、`step_count` |
@@ -142,7 +142,7 @@ engine 推理进程（async afire）：
 | --- | --- | --- |
 | `before_prompt_build` | 初始 messages 组装完成后、发送 LLM 前。 | 过程性拦截；向 prompt 贡献内容应优先用 prompt sections。 |
 | `before_step` | 每轮推理开始前。 | 取消检查、preempt 注入、上下文压缩。 |
-| `after_llm_call` | provider 返回 `ProviderResponse` 后。 | 统计 token 用量。 |
+| `after_llm_call` | provider 返回 `ProviderResponse` 后。 | 替换响应（备用渠道、回复质量检查）：设置 `ctx.response`。钩子链结束后，本步发出过但最终没被采用的请求由宿主统一发 `llm_request_aborted` 作废（原因取替代它的那次 `call_provider` 的 `reason`，钩子自建的响应记为 `replaced`）；`channels.response_notices` 为用户可见说明。 |
 | `before_tool_call` | 工具执行前。 | finish 并列保护、审批、工具策略。 |
 | `terminal_tool` | 终止型伪工具（finish/ask）实际执行前。 | preempt 拦截：channels 的 `intercepted` 表示已写拦截结果、跳过执行但任务继续。 |
 | `execute_tool` | 真实工具执行策略点（start 事件后、执行前）。 | 执行策略接管：channels 的 `execution`（awaitable 或 async_started 标记），单主。授权仍归 before_tool_call。 |
@@ -162,12 +162,11 @@ supervisor 进程（sync fire）：`on_inbound_message`、`on_schedule_tick`、`
 | handler 类 | name | hook point | priority | 说明 |
 | --- | --- | --- | ---: | --- |
 | `PreemptChecker` | `preempt_checker` | `before_step`、`terminal_tool` | 100 | 检查取消请求和软打断状态。需要注入新用户消息时，调用 `rebuild_dynamic_context` 重建动态上下文（经 prompt sections）并追加新消息。 |
-| `CompactChecker` | `compact_checker` | `before_step` | 50 | 在循环顶部执行 microcompact、闲置后的 proactive snip，并在上下文超过阈值时触发系统压缩节点。 |
+| `CompactChecker` | `compact_checker` | `before_step` | 50 | 上下文超过 `engine.compact.threshold_tokens` 时触发系统压缩节点（单次请求上限由 `engine/context_window/request_view.py` 负责，只改请求视图）。 |
 | `KnowledgeInjector` | `knowledge_inject` | 无（目录插件） | 50 | 在 `__init__` 中通过 `ctx.contributions.prompt_sections` 注册 `knowledge_static` / `knowledge_dynamic` 两个 section，统一构建 skill、memory 的静态与动态注入内容；同时提供六个 skill/memory CRUD 工具（engine）；supervisor 进程挂 `admin/config` 下五个 skills 端点与设置面板静态资源（`web` 声明 settings 槽位 tab，icon 可声明），端点复用插件内的 catalog 解析器。 |
 | `FinishGuardHandler` | `finish_guard` | `before_tool_call` | 100 | 拒绝 `finish()` 与其他非 `intermediate_reply()` 工具在同一轮同时调用，避免任务终止后遗漏其他工具结果。 |
 | `ApprovalHandler` | `approval` | `before_tool_call` | 90 | 在真实工具执行前调用 `RunContext` 上可用的审批接口，并把审批结果归一化为 `HookResult`。 |
 | `AttachmentCollector` | `attachment_collector` | `after_tool_call` | 0 | 从真实工具结果中收集附件，写入局部附件列表和 loop state，供最终输出选择。 |
-| `UsageTracker` | `usage_tracker` | `after_llm_call` | 0 | 读取 `ProviderResponse.usage`，累加到 `RunContext.total_usage`。 |
 | `PlaintextRetryHandler` | `plaintext_retry` | `before_response` | 0 | 处理没有工具调用的纯文本响应。hybrid 模式下生成隐式 finish；tool-only 模式下追加重试提示，超过次数后失败。 |
 | `ContextSnapshotSaver` | `context_snapshot_saver` | `on_task_end`、`on_task_error` | 0 | 保存循环上下文快照，并把 `context_ref` 和 `snapshot_saved` 写入 `ctx.extra`。 |
 | `SpillPolicy` | `spill_policy` | `after_tool_call` | 0 | 工具结果截断与 artifact 溢出策略，经 `result_override` 通道改写结果呈现。 |
@@ -199,7 +198,7 @@ supervisor 进程（sync fire）：`on_inbound_message`、`on_schedule_tick`、`
 | `author` | 作者。 |
 | `handler_class` | 可选。hook handler 类名；配合 `hook_points` 构成自动发现模式。 |
 | `hook_points` | 可选。`[(hook点, 方法名)]` 列表，loader 自动注册。 |
-| `priority` | 可选。hook 执行优先级，缺省读实例的 `priority` 属性。 |
+| `priority` | 可选。hook 执行优先级，默认读实例的 `priority` 属性。 |
 | `wants_context` | 可选。为 true 时 handler 类构造收到 EngineContext；不声明则零参构造。 |
 | `tools` | 可选。工具声明列表，注册进 ToolRegistry。 |
 | `web` | 可选。前端贡献（panels/slots/annotators/styles），见后文。 |
@@ -395,29 +394,36 @@ def register(ctx) -> None:
 
 - `ctx.hooks`（拦截型）：HookRegistry，13 个 hook 点。通道语义集中在 `channels` dict（CHANNEL_SEMANTICS 表：execution 单主、result_override 按键合并、intercepted 或聚合、未知键默认 first），支持 stop_chain 断链。
 - `ctx.providers`（渠道型）：ProviderRegistry，模型后端注册。
-- `ctx.contributions`（声明型容器）：按名挂载 face，用 `get(name)` 取用。当前已挂载：`prompt_sections`（engine）、`routes`（supervisor）、`nodes`（engine + supervisor）。新增 face 不需要改框架，调用 `Contributions.mount(name, face)`。
+- `ctx.contributions`（声明型容器）：按名挂载 face，用 `get(name)` 取用。当前已挂载：`routes`（supervisor）、`prompt_sections`、`nodes`、`prompts`（engine + supervisor）。supervisor 挂 `prompt_sections` 是为了提示词预览走同一拼装入口：section render 必须只读（不写文件、不发请求），`sctx.preview` 为 true 时连命中记录这类内存副作用也不做；只属于 engine 的钩子、工具、门控请以 `tool_visibility` / `tools` face 是否存在来判断进程。新增 face 不需要改框架，调用 `Contributions.mount(name, face)`。
 
 ### nodes face（engine + supervisor 进程）
 
-插件声明节点，Paradox 式覆盖语义：**插件声明 > engine/system_nodes/ > config/nodes/**。声明即生效，卸载插件自动回落到文件来源。
+插件声明节点，Paradox 式覆盖语义：**插件声明 > config/nodes/**。声明即生效，卸载插件自动回落到文件来源。
 
 ```python
 # 命令式（register(ctx) 或 wants_context 的 handler 构造里）
 nodes = ctx.contributions.get("nodes")
 if nodes is not None:
-    nodes.register({"id": "my.node", "type": "ai", "name": "My Node", "prompt": "..."})
+    nodes.register({"id": "my.node", "type": "ai", "name": "My Node"})
+    prompts = ctx.contributions.get("prompts")
+    if prompts is not None:
+        prompts.register({"id": "my.node", "entries": [{"id": "main", "content": "..."}, {"slot": "history"}]})
 
 # 声明式（PLUGIN_META）
 PLUGIN_META = {
     ...,
     "nodes": [
-        {"id": "my.node", "type": "ai", "name": "My Node", "prompt": "..."},
-        {"file": "nodes/other.yaml"},   # 包内文件引用，id 缺省取文件名
+        {"id": "my.node", "type": "ai", "name": "My Node"},
+        {"file": "nodes/other.yaml"},   # 包内文件引用，id 默认取文件名
+    ],
+    "prompts": [
+        {"file": "prompts/my.node.yaml"},   # 提示词预设，格式同 config/prompts/<id>.yaml
     ],
 }
 ```
 
-- 声明 dict 与节点 YAML 同构（kind/type/name/prompt/tool_access/...），解析复用 `load_node` 同一条路径。
+- 声明 dict 与节点 YAML 同构（kind/type/name/preset/tool_access/...），解析复用 `load_node` 同一条路径。节点不含 `prompt`：提示词由同 id（或 `preset` 指定）的预设提供。
+- `prompts` face 同构：`PLUGIN_META.prompts` 声明的预设优先于 `config/prompts/`，只读，卸载插件即回落；格式与校验见 [configuration.md](configuration.md)「提示词预设」（`engine/prompt_presets.py`）。插件要提供可编辑的静态文本时，提供片段模板（`config/prompts/fragments/*.example.md`）给预设引用，不做成 prompt section。自己拼装请求的插件（如 draw 接管 `draw.novelai_planner`）用 `register_target(name, spec, preview=…)` 注册预设 target（两个进程都注册），预设与片段仍是同一套存储与接口，插件只按 target 的槽位拼装；插件若有自己的可视化编辑器，在 spec 里声明 `editor: {plugin, panel, view, label}`，主「提示词」页就只列出并跳转到该面板视图，不再提供第二个编辑器（draw 的「提示词模板」页即如此，见 configuration.md「插件 target」）。
 - 同 id 声明压过内核默认与用户文件；两个不同插件声明同 id 拒绝（与 routes face 冲突策略一致），同插件重声明（重载）替换。
 - 声明损坏（解析失败）时回退文件来源并告警，不会静默摧毁同名节点。
 - 消费端：`load_node`（dispatch/task_router）、runner 的 switch_node 发现与节点信息缓存（按注册表版本号失效）、supervisor `/v1/admin/config/nodes` 清单（source 标记 `plugin`，附带声明者插件名）。
@@ -442,7 +448,7 @@ if routes is not None:
 
 插件可声明前端贡献，web 前端启动时从 `/v1/plugins` 读取 manifest 消费：
 
-- `panels`：iframe 面板，`slot: "right"`（聊天右栏）或 `"settings"`（设置区独立 tab）。面板内用 `window.parent.__CLONOTH_BOOT__` 取 token/sessionId；宿主自动注入主题变量与滚动条规则。声明 `replaces: "files"` 时在同一 overlayId 上与宿主内置面板竞争，`priority` 缺省 50，高于宿主内置的 0，卸载后自动回落内置实现。
+- `panels`：iframe 面板，`slot: "right"`（聊天右栏）或 `"settings"`（设置区独立 tab）。面板内用 `window.parent.__CLONOTH_BOOT__` 取 token/sessionId；宿主自动注入主题变量与滚动条规则，以及共享的提示词结构编辑器样式（`ple-*` 类名，见 [configuration.md](configuration.md)「提示词预设」）。声明 `replaces: "files"` 时在同一 overlayId 上与宿主内置面板竞争，`priority` 默认 50，高于宿主内置的 0，卸载后自动回落内置实现。
 - `slots`：槽位脚本，`script` 为 ES module 源码（或 `{"file": "client/x.js"}` 引用文件）。上下文 `{ el, data, api, state, events }`；`mode: "replace"` 可接管整个槽位。
 - `styles`：全局 CSS（或 `{"file": ...}` 引用）。
 

@@ -17,6 +17,8 @@ from pathlib import Path
 import uvicorn
 from dotenv import load_dotenv
 
+from clonoth_fs import atomic_write_text
+
 from .api import create_app
 from .config_store import ConfigStore
 from .eventlog import EventLog
@@ -225,7 +227,7 @@ def main() -> None:
 
     def _write_port_file(port: int) -> None:
         try:
-            _port_file.write_text(str(port), encoding="utf-8")
+            atomic_write_text(_port_file, str(port))
             _log(f"[supervisor] wrote port file: {_port_file} = {port}")
         except Exception as e:
             _log(f"[supervisor] failed to write port file: {e}")
@@ -249,10 +251,11 @@ def main() -> None:
     # When CLONOTH_ADMIN_TOKEN is unset, get_admin_token() creates a new token for
     # each Supervisor process. Workers used to start first and read the previous
     # process's token from data/.admin_token, so every protected request returned
-    # 401 until the workers were restarted again.
-    from .admin_api import get_admin_token
+    # 401 until the workers were restarted again. The token itself never goes
+    # to the log: journald keeps stdout, and log readers must not get admin rights.
+    from .auth import get_admin_token
     _admin_token_file = data_dir / ".admin_token"
-    _admin_token_file.write_text(get_admin_token(), encoding="utf-8")
+    atomic_write_text(_admin_token_file, get_admin_token(), mode=0o600)
     _log(f"[supervisor] initialized admin token file before worker startup: {_admin_token_file}")
 
     _ensure_web_frontend(workspace_root, _log)
@@ -388,7 +391,7 @@ def main() -> None:
         access_log=access_log,
         log_config=_uvi_log_cfg,
         # [2026-07-17] Disable protocol-level WebSocket ping. Supervisor already
-        # sends app-level heartbeat every 30s (_WS_HEARTBEAT_SEC in api.py).
+        # sends app-level heartbeat every 30s (WS_HEARTBEAT_SEC in routes/_ws.py).
         # Uvicorn default (20s/20s) causes spurious disconnects under CPU load.
         ws_ping_interval=None,
         ws_ping_timeout=None,

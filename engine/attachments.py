@@ -447,3 +447,4 @@ def _resolve_file_url(url: str, workspace_root: Path) -> str | None:
 
     b64 = base64.b64encode(data).decode("ascii")
     return f"data:{mime};base64,{b64}"
+

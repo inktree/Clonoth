@@ -42,11 +42,10 @@ export interface NodeConfigFormState {
   name: string;
   description: string;
   type: NodeConfigType;
-  model: string;
-  provider: string;
   memory_book: string;
   persistent: boolean;
-  prompt: string;
+  /** Bound prompt preset id (read-only here; presets live in config/prompts/). Empty = same id as the node. */
+  preset: string;
   delegate_targetsText: string;
   tool_access_mode: ToolAccessMode;
   tool_access_allowText: string;
@@ -147,11 +146,9 @@ export function parseNodeConfig(raw: string, fallbackId = ''): NodeConfigFormSta
     name: str(doc.name),
     description: str(doc.description),
     type: normalizeNodeConfigType(str(doc.type, 'ai')),
-    model: str(doc.model),
-    provider: str(doc.provider),
     memory_book: str(doc.memory_book),
     persistent: doc.persistent === true,
-    prompt: str(doc.prompt),
+    preset: str(doc.preset),
     delegate_targetsText: Array.isArray(doc.delegate_targets) ? doc.delegate_targets.map(String).join(', ') : '',
     tool_access_mode: parseToolAccessMode(ta),
     tool_access_allowText: Array.isArray(ta.allow) ? ta.allow.map(String).join(', ') : '',
@@ -165,11 +162,10 @@ export function serializeNodeConfig(raw: string, form: NodeConfigFormState): str
   doc.name = form.name.trim();
   doc.description = form.description.trim();
   doc.type = form.type;
-  doc.model = form.model.trim();
-  if (form.provider.trim()) doc.provider = form.provider.trim(); else delete doc.provider;
+  // The model is chosen in data/config.yaml node_models (channel scheme + model), not in the node file.
+  for (const key of ['model', 'provider', 'base_url', 'api_key']) delete doc[key];
   if (form.memory_book.trim()) doc.memory_book = form.memory_book.trim(); else delete doc.memory_book;
   doc.persistent = form.persistent;
-  if (form.prompt.trim()) doc.prompt = form.prompt; else delete doc.prompt;
   doc.delegate_targets = commaTextToItems(form.delegate_targetsText);
   // 表单态 allow/deny 是 UI 概念；后端 ToolAccess 合法集合为
   // {none, all, allowlist}。allow → mode:allowlist；deny → mode:all + deny 列表。

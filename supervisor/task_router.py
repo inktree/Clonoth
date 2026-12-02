@@ -162,6 +162,16 @@ def carry_platform_auth(payload: dict[str, Any], source_task: Task | None) -> No
         payload["platform_auth"] = dict(auth)
 
 
+def _child_delivered_attachments(result: Any) -> bool:
+    """子节点 finish 是否声明已自行把附件直发给用户（result.attachments_delivered）。"""
+    if not isinstance(result, dict):
+        return False
+    try:
+        return int(result.get("attachments_delivered") or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
 class TaskRouterMixin:
     """提供 _route_completed_task_locked 及其子路由方法。
 
@@ -253,7 +263,7 @@ class TaskRouterMixin:
                         continue
                     try:
                         rec = json.loads(line)
-                        # Rewrite session_id so snip_history and summary write-back
+                        # Rewrite session_id so turn summary write-back
                         # can find the record under the parent session.
                         rec["session_id"] = parent_session_id
                         pf.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -331,9 +341,9 @@ class TaskRouterMixin:
                 return parent_session_id
             # [2026-05-19] Merge branch transcript records into parent transcript.
             # Why: engine writes TaskRecord to branch_xxx.jsonl (keyed by task.session_id),
-            # but turn_summary and snip_history look up records in the parent transcript.
+            # but turn_summary looks up records in the parent transcript.
             # How: append all branch transcript lines to parent transcript file.
-            # Purpose: ensure turn summary write-back and snip_history can find the records.
+            # Purpose: ensure turn summary write-back can find the records.
             self._merge_branch_transcript_locked(parent_session_id, branch_session_id)
         # [Fork/Merge 2026-05-12] finalize 标记写入 task.input。
         # 原因：完成、取消、僵尸回收等路径都可能尝试收束同一个入口分支。
@@ -1060,6 +1070,8 @@ class TaskRouterMixin:
 
     def _route_fail_locked(self, task: Task, action: dict[str, Any]) -> None:
         error = str(action.get("error") or "unknown error").strip()
+        if task.input.get("_output_committed"):
+            return
         # [2026-08-26] 失败落盘：错误同步写入 conversation JSONL（message_type=error）。
         # 此前错误只进 event log（outbound_message），刷新后历史加载时失败轮凭空
         # 消失，schedule 会话更是完全无人可见。写入与 outbound 同一路由 session，
@@ -1196,7 +1208,27 @@ class TaskRouterMixin:
         action_type: str = "",
         delivery_task: Task | None = None,
     ) -> None:
-        """尝试恢复 caller 节点。如果没有 caller，把 fallback_result 输出给用户。"""
+        """尝试恢复 caller 节点。如果没有 caller，把 fallback_result 输出给用户。
+
+        本次完成的输出一旦交付（恢复 caller / 回调 / outbound）即记 _output_committed，
+        路由抛异常后同一 worker 重交时不再重复输出（见 complete_task）。
+        """
+        if task.input.get("_output_committed"):
+            return
+        self._deliver_caller_or_output_locked(
+            task, resume_data, fallback_result, action_type=action_type, delivery_task=delivery_task,
+        )
+        task.input["_output_committed"] = True
+
+    def _deliver_caller_or_output_locked(
+        self,
+        task: Task,
+        resume_data: dict[str, Any],
+        fallback_result: dict[str, Any],
+        *,
+        action_type: str = "",
+        delivery_task: Task | None = None,
+    ) -> None:
         # 优先尝试直接唤醒 suspended 的 caller
         caller_id = (task.caller_task_id or "").strip()
         if caller_id:
@@ -1281,6 +1313,67 @@ class TaskRouterMixin:
 
 
     # ------------------------------------------------------------------ #
+    #  子任务附件直发
+    # ------------------------------------------------------------------ #
+
+    def _emit_dispatch_attachment_outbound_locked(
+        self,
+        *,
+        session_id: str,
+        conversation_key: str,
+        task: Task,
+        attachments: list[Any] | None,
+    ) -> bool:
+        """把子任务产出的附件直接作为 outbound_message 发给用户（须持 self._lock）。
+
+        Why: 绘图子任务（draw.novelai_planner / draw.image_gen）完成后，图片原本
+        只随 dispatch_result 回到调用方节点，调用方模型常常只回一句“已生成”而不带
+        附件，图片就到不了 QQ/Discord。How: 子任务完成即由 Supervisor 直发附件，
+        随后的回调只携带 attachments_outbound_sent 标记；用子任务 id 在 task.input
+        上打标防重发（本仓库没有 find_outbound_delivery）。Purpose: 生成的图片恰好
+        发出一次，不依赖调用方模型是否记得转发。
+        """
+        if not session_id or not attachments:
+            return False
+        if session_id not in self.sessions:
+            return False
+        if bool(task.input.get("_dispatch_attachments_sent")):
+            return True
+        node_id = str(task.node_id or task.tool_name or "").strip()
+        payload: dict[str, Any] = {
+            "text": "",
+            "attachments": list(attachments),
+            "message_type": "dispatch_attachment",
+            "action_type": "dispatch_attachment",
+            "child_task_id": task.task_id,
+            "child_node_id": node_id,
+        }
+        child_session_id = str(task.input.get("child_session_id") or "").strip()
+        if child_session_id:
+            payload["child_session_id"] = child_session_id
+        if node_id:
+            payload["node_id"] = node_id
+        if conversation_key:
+            # 适配器重启后 SDK 仍可凭 payload 里的 conversation_key 投递。
+            payload["conversation_key"] = conversation_key
+        evt = self.eventlog.append(
+            session_id=session_id,
+            component="supervisor",
+            type_="outbound_message",
+            payload=payload,
+        )
+        task.input["_dispatch_attachments_sent"] = True
+        try:
+            self._apply_outbound_message(
+                seq=int(evt.get("seq", 0) or 0),
+                session_id=session_id,
+                payload=payload,
+            )
+        except Exception as exc:
+            log.warning("dispatch attachment outbound apply failed: %s", exc)
+        return True
+
+    # ------------------------------------------------------------------ #
     #  异步 dispatch 结果注入
     # ------------------------------------------------------------------ #
 
@@ -1337,6 +1430,20 @@ class TaskRouterMixin:
         # 或内部注入都应通过 fork 分支并发处理。做法：移除 running/suspended 入口任务的
         # 自动 preempt 分支，直接创建 inbound。目的：同一 session 下多个入口分支可并行运行。
 
+        conv_key = session_info.conversation_key
+        channel = session_info.channel
+        # 子任务附件先直发用户，再决定回调走 preempt 还是 inbound；两条路都不再带附件。
+        attachments_outbound_sent = self._emit_dispatch_attachment_outbound_locked(
+            session_id=route_session_id,
+            conversation_key=conv_key,
+            task=task,
+            attachments=result_atts,
+        ) if result_atts else False
+        if attachments_outbound_sent:
+            result_atts = None
+        # 子节点自己已直发的附件（如 NovelAI 逐张直发）同样算已送达，调用方模型不必再找、再发。
+        attachments_delivered = attachments_outbound_sent or _child_delivered_attachments(fallback_result)
+
         # [AutoC 2026-07-05] 无 branch 模式下优先 preempt running task，避免并发写同一 ConversationStore
         # [2026-09-13] preempt 改为追加语义：多个回调并发到达不再互相覆盖。
         branchless_task = self._is_branchless_running_task_locked(route_session_id)
@@ -1348,8 +1455,6 @@ class TaskRouterMixin:
             return
 
         # ---- branch 模式或无 running task：创建 inbound → 新 branch task ----
-        conv_key = session_info.conversation_key
-        channel = session_info.channel
         msg_id = f"async_dispatch:{task.task_id}"
 
         payload: dict[str, Any] = {
@@ -1363,6 +1468,8 @@ class TaskRouterMixin:
             "child_task_id": task.task_id,
             "child_session_id": child_session_id,
         }
+        if attachments_delivered:
+            payload["attachments_outbound_sent"] = True
         if result_atts:
             payload["attachments"] = result_atts
         carry_platform_auth(payload, task)
@@ -1447,6 +1554,19 @@ class TaskRouterMixin:
             else None
         )
 
+        conv_key = session_info.conversation_key
+        channel = session_info.channel
+        # 子任务附件先直发用户；必须排在承接查找之前，preempt 路径同样不再带附件。
+        attachments_outbound_sent = self._emit_dispatch_attachment_outbound_locked(
+            session_id=target_session_id,
+            conversation_key=conv_key,
+            task=task,
+            attachments=result_atts,
+        ) if result_atts else False
+        if attachments_outbound_sent:
+            result_atts = None
+        attachments_delivered = attachments_outbound_sent or _child_delivered_attachments(fallback_result)
+
         # [2026-09-13] 三级承接查找：优先 preempt "认识"派发记录的活跃 task
         # （origin task 本身，或带承接标记的 fork task），都不在时才 fork 新
         # inbound 并打标记。preempt 注入为追加语义，多条回调不互相覆盖。
@@ -1454,7 +1574,10 @@ class TaskRouterMixin:
         if carrier is not None:
             self._append_preempt_to_task_locked(
                 carrier,
-                self._format_dispatch_preempt_text(task, fallback_result),
+                self._format_dispatch_preempt_text(
+                    task, fallback_result,
+                    attachments_outbound_sent=attachments_delivered,
+                ),
                 result_atts,
                 source="dispatch_origin_result",
                 child_task=task,
@@ -1462,8 +1585,6 @@ class TaskRouterMixin:
             return
 
         # ---- branch 模式或无 running task：构造 inbound payload 并注入目标 session ----
-        conv_key = session_info.conversation_key
-        channel = session_info.channel
         msg_id = f"dispatch_origin:{task.task_id}"
 
         payload: dict[str, Any] = {
@@ -1481,6 +1602,18 @@ class TaskRouterMixin:
         # 身份，后续同源回调据此找到它并 preempt 注入，不再各自 fork。
         if origin_task_id:
             payload["_dispatch_owner_root_task_id"] = origin_task_id
+        # 回调唤醒的就是派发者节点，不交给会话的默认入口节点。派发者本身是被委派的
+        # 子节点时，唤醒任务沿用它的 dispatch_origin：结果继续交回它的调用方，
+        # 而不是作为一个能直接对用户说话的新入口任务。
+        if caller_node:
+            payload["entry_node_id"] = caller_node
+        origin_task = self.tasks.get(origin_task_id) if origin_task_id else None
+        upstream_origin = origin_task.input.get("_dispatch_origin") if origin_task is not None else None
+        if isinstance(upstream_origin, dict) and upstream_origin:
+            payload["dispatch_origin"] = dict(upstream_origin)
+            payload["entry_node_id"] = origin_task.node_id
+        if attachments_delivered:
+            payload["attachments_outbound_sent"] = True
         if result_atts:
             payload["attachments"] = result_atts
         carry_platform_auth(payload, task)
@@ -1534,7 +1667,10 @@ class TaskRouterMixin:
             return best
         return self._is_branchless_running_task_locked(target_session_id)
 
-    def _format_dispatch_preempt_text(self, task: Task, fallback_result: dict[str, Any]) -> str:
+    def _format_dispatch_preempt_text(
+        self, task: Task, fallback_result: dict[str, Any], *,
+        attachments_outbound_sent: bool = False,
+    ) -> str:
         """构造 preempt 注入用的子任务回调文本（机器标签包裹）。
 
         [2026-09-13] Why: 回调以 user 角色进入对话，裸自然语言无法与用户发言
@@ -1551,6 +1687,9 @@ class TaskRouterMixin:
         if task.task_id:
             meta["task_id"] = task.task_id
         meta["status"] = str((task.result or {}).get("action") or "").strip() or "finish"
+        if attachments_outbound_sent:
+            # 附件已由 Supervisor 直发，告知调用方模型不要再转发一次。
+            meta["attachments_delivered"] = True
         instr = str(task.input.get("instruction") or "").strip()
         if instr:
             if len(instr) > 120:
@@ -1623,10 +1762,16 @@ class TaskRouterMixin:
             return None
         return task
 
-    def inject_async_result(self, session_id: str, text: str, attachments: list | None = None, source_task_id: str = "") -> dict[str, Any]:
+    def inject_async_result(
+        self, session_id: str, text: str, attachments: list | None = None, source_task_id: str = "",
+        *, node_id: str = "", tool_name: str = "", success: bool | None = None,
+    ) -> dict[str, Any]:
         """注入异步工具结果到 session。
 
-        优先复用 dispatch 的三级承接查找（原任务、同源承接分支、无分支入口），
+        成功且带附件的异步工具（如 nai_generate）走直发快通道：附件作为 outbound_message
+        直接发给用户，不再经过调用方模型。仅引擎显式上报 success=True 时启用；失败结果和
+        无成功信息的旧式调用必须把文本送回模型，不走快通道。
+        其余情况优先复用 dispatch 的三级承接查找（原任务、同源承接分支、无分支入口），
         找到后追加 preempt；否则创建带源任务归属的 inbound，供后续结果复用。
         """
         with self._lock:
@@ -1635,6 +1780,39 @@ class TaskRouterMixin:
                 return {"ok": False, "error": "session not found"}
 
             result_atts = list(attachments or [])
+
+            if result_atts and success is True:
+                payload: dict[str, Any] = {
+                    "text": "",
+                    "attachments": [{"path": p} for p in result_atts],
+                    "message_type": "async_tool_attachment",
+                    "action_type": "async_tool_attachment",
+                }
+                _node_id = str(node_id or "").strip()
+                if _node_id:
+                    payload["node_id"] = _node_id
+                if source_task_id:
+                    payload["task_id"] = source_task_id
+                _tool = str(tool_name or "").strip()
+                if _tool:
+                    payload["tool_name"] = _tool
+                if session_info.conversation_key:
+                    payload["conversation_key"] = session_info.conversation_key
+                evt = self.eventlog.append(
+                    session_id=session_id,
+                    component="supervisor",
+                    type_="outbound_message",
+                    payload=payload,
+                )
+                try:
+                    self._apply_outbound_message(
+                        seq=int(evt.get("seq", 0) or 0),
+                        session_id=session_id,
+                        payload=payload,
+                    )
+                except Exception as exc:
+                    log.warning("async tool attachment outbound apply failed: %s", exc)
+                return {"ok": True, "strategy": "outbound_attachment"}
 
             # ---- 策略 1 & 2：三级承接查找（优先原 task 本身 running/pending，其次同源已唤醒的承接 branch task，最后无 branch 模式入口 task） ----
             target_task: Task | None = self._find_dispatch_callback_carrier_locked(source_task_id, session_id)
@@ -1800,10 +1978,7 @@ class TaskRouterMixin:
             keep_recent = int(task.input.get("_compact_keep_recent", 6))
         except (TypeError, ValueError):
             keep_recent = 6
-        try:
-            threshold_tokens = int(task.input.get("_compact_threshold_tokens", 0) or 256000)
-        except (TypeError, ValueError):
-            threshold_tokens = 256000
+        threshold_tokens = self._compact_threshold(task.input)
 
         try:
             act = str((task.result or {}).get("action") or "").strip()
@@ -1945,7 +2120,7 @@ class TaskRouterMixin:
                 # Emergency truncation: even without a valid summary, force-remove
                 # old segments to break the compact loop.
                 _keep = int(caller.input.get("_compact_keep_recent", 6))
-                _threshold = int(caller.input.get("_compact_threshold_tokens", 0) or 256000)
+                _threshold = self._compact_threshold(caller.input)
                 _emergency_summary = (
                     "[Context compaction summary generation failed; older messages were trimmed to restore service]"
                 )
@@ -1974,7 +2149,7 @@ class TaskRouterMixin:
                 cr = self._apply_compact_via_conv_store_locked(
                     target_sid_for_conv, summary,
                     keep_recent=int(caller.input.get("_compact_keep_recent", 6)),
-                    threshold_tokens=int(caller.input.get("_compact_threshold_tokens", 0) or 256000),
+                    threshold_tokens=self._compact_threshold(caller.input),
                 )
                 if cr["after"] < cr["before"]:
                     self._resume_compact_parent_locked(
@@ -1997,7 +2172,7 @@ class TaskRouterMixin:
                     keep_recent = int(caller.input.get("_compact_keep_recent", 6))
                     compressed = apply_compact_summary(
                         old_messages, summary, keep_recent=keep_recent,
-                        threshold_tokens=int(caller.input.get("_compact_threshold_tokens", 0) or 256000),
+                        threshold_tokens=self._compact_threshold(caller.input),
                     )
                     if len(compressed) < len(old_messages):
                         snapshot["messages"] = compressed
@@ -2014,6 +2189,12 @@ class TaskRouterMixin:
 
         # 失败路径：记录错误、发通知、恢复父 task
         _fail_sid = target_sid_for_conv or caller.session_id
+        if act == "cancelled":
+            # Engine shut down mid-compaction: not a compactor failure, so no
+            # breaker count and no notice; the next turn's check retries.
+            log.info("compact cancelled for session %s; resuming caller", _fail_sid)
+            self._resume_compact_parent_locked(caller, parent_ctx_ref, success=False)
+            return
         _fail_act = act or "unknown"
         log.warning(
             "compact failed for session %s: compactor returned action=%s",
@@ -2036,9 +2217,19 @@ class TaskRouterMixin:
             caller, parent_ctx_ref, success=False,
         )
 
+    def _compact_threshold(self, task_input: dict[str, Any]) -> int:
+        """Threshold carried by the compactor dispatch, else the configured one."""
+        from engine.context_window.meter import context_policy
+
+        try:
+            carried = int(task_input.get("_compact_threshold_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            carried = 0
+        return carried or context_policy(load_runtime_config(self.workspace_root)).compact_threshold
+
     def _apply_compact_via_conv_store_locked(
         self, target_session_id: str, summary: str, *, keep_recent: int,
-        threshold_tokens: int = 256000,
+        threshold_tokens: int,
     ) -> dict[str, int]:
         """Step 2（2026-04-16）：在 ConversationStore 层面执行压缩。
 
@@ -2055,11 +2246,11 @@ class TaskRouterMixin:
         from datetime import datetime, timezone
         from engine.conversation_store import ConversationStore, Message, MessageType
         from engine.compact import (
-            estimate_message_tokens,
             invalidate_stale_usage,
             is_snipped_message,
             split_task_segments,
         )
+        from engine.context_window.meter import estimate
 
         store = ConversationStore(self.workspace_root / "data" / "conversations")
         msgs = store.load(target_session_id)
@@ -2086,7 +2277,7 @@ class TaskRouterMixin:
             to_remove.extend(seg)
 
         # P6.5 Metadata Preservation: 收集被压缩掉的消息所属的 source_task_id，
-        # 存入 summary 消息的 meta 中。L2 snip_history 据此判断哪些 task 已被
+        # 存入 summary 消息的 meta 中。据此判断哪些 task 已被
         # LLM 压缩过，避免因 ID 丢失而反复 fall through 到 LLM compact。
         # [2026-04-26] 累积继承：旧 compact_summary 被再次压缩时，
         # 继承其 meta.compressed_task_ids，防止历史 ID 丢失。
@@ -2125,10 +2316,9 @@ class TaskRouterMixin:
         # --- Progressive keep_recent reduction ---
         # If the compressed result still exceeds the token threshold,
         # drop older kept segments one at a time until we fit or reach 0.
-        # Estimate tokens as total chars / 3 (mixed CJK/English).
         _threshold = threshold_tokens
         try:
-            _total_tokens = sum(estimate_message_tokens(m) for m in new_messages)
+            _total_tokens = estimate(new_messages)
             while keep_recent > 1 and _threshold > 0 and _total_tokens > _threshold:
                 keep_recent -= 1
                 kept_segments = segments[-keep_recent:] if keep_recent > 0 else []
@@ -2137,7 +2327,7 @@ class TaskRouterMixin:
                     to_keep.extend(seg)
                 invalidate_stale_usage(to_keep)
                 new_messages = [summary_msg] + to_keep
-                _total_tokens = sum(estimate_message_tokens(m) for m in new_messages)
+                _total_tokens = estimate(new_messages)
                 log.info(
                     "conv_store compact: still over threshold, reduced keep_recent to %d",
                     keep_recent,
@@ -2156,11 +2346,16 @@ class TaskRouterMixin:
             # [2026-05-17] Why: callers treat after==before as an unsuccessful
             # compact, so persisting a same-length replacement can mutate durable
             # history while the engine still believes compact failed. How: return
-            # counts without replace_all unless the new message list is shorter.
+            # counts without writing unless the new message list is shorter.
             # Purpose: avoid no-op rewrites and prevent compact retry loops.
             return result
 
-        store.replace_all(target_session_id, new_messages)
+        # Rewrite by id in one atomic replace: rows the engine appended after the
+        # load above are not in removed_ids and survive.
+        removed_ids = {m.id for m in msgs} - {m.id for m in to_keep}
+        if not store.compact_rows(target_session_id, removed_ids, [summary_msg]):
+            log.warning("conv_store compact: write-back gave up for %s (file kept changing)", target_session_id)
+            return {**result, "after": before}
         # Clear stale _session_context_usage entries for target_session_id and its branches
         for usage_key in list(self._session_context_usage):
             usage_session_id, _ = usage_key
@@ -2272,16 +2467,20 @@ class TaskRouterMixin:
             if base_last_id:
                 idx = next((i for i, message in enumerate(branch_msgs) if message.id == base_last_id), None)
             if idx is not None:
-                branch_tail = branch_msgs[idx + 1:]
+                prefix_len = idx + 1
             elif len(branch_msgs) >= base_count:
-                branch_tail = branch_msgs[base_count:]
+                prefix_len = base_count
             else:
                 log.warning(
                     "compact branch sync skipped for %s: anchor %s missing and base_count=%d exceeds len=%d",
                     branch, base_last_id, base_count, len(branch_msgs),
                 )
                 return
-            store.replace_all(branch, list(new_messages) + branch_tail)
+            branch_tail = branch_msgs[prefix_len:]
+            removed_ids = {m.id for m in branch_msgs[:prefix_len]}
+            if not store.compact_rows(branch, removed_ids, list(new_messages)):
+                log.warning("compact branch sync skipped for %s: no rows rewritten", branch)
+                return
             for task in tasks:
                 task.input["base_count"] = len(new_messages)
                 task.input["base_last_id"] = new_messages[-1].id
@@ -2316,7 +2515,10 @@ class TaskRouterMixin:
             if before <= keep_recent + 1:
                 return
             child_keep = child_msgs[-keep_recent:] if keep_recent > 0 else []
-            store.replace_all(child, [self._clone_compact_summary_message(summary_msg)] + child_keep)
+            removed_ids = {m.id for m in child_msgs[:before - len(child_keep)]}
+            if not store.compact_rows(child, removed_ids, [self._clone_compact_summary_message(summary_msg)]):
+                log.warning("compact child sync skipped for %s: no rows rewritten", child)
+                return
             log.info(
                 "compact child sync: %s %d → %d",
                 child,
@@ -2363,7 +2565,7 @@ class TaskRouterMixin:
 
         write_task_record 是 append 模式（追加到 JSONL），所以回写 summary 时
         会追加一条新记录。同一 task_id 出现多次时，后者覆盖前者——
-        snip_history 遍历全部 records 取最后一条有 summary 的。
+        读取方遍历全部 records 取最后一条有 summary 的。
         """
         act = str((task.result or {}).get("action") or "").strip()
         _ts_route_sid = str(task.input.get("_target_session_id") or task.session_id or "").strip()

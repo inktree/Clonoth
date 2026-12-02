@@ -99,9 +99,9 @@ User
 1. **加载节点定义**
    - 从 `config/nodes/<node_id>.yaml` 读取节点配置。
 2. **组装 system prompt**
-   - 展开 `{{include:...}}`
+   - 读取节点绑定的提示词预设 `config/prompts/<preset>.yaml`（缺失用 `.example.yaml`，见 [configuration.md](configuration.md)「提示词预设」），每个启用条目各成一条消息，片段从 `config/prompts/fragments/` 读取。
    - 替换 `{{node_id}}`、`{{node_name}}`、`{{instruction}}`、`{{now}}` 等变量。
-   - 如果 prompt 内含 `# %%DYNAMIC%%`，会拆成静态 system 消息和动态 system 消息段。
+   - `scope: dynamic` 的条目进入本轮动态上下文，不放在前缀里。
 3. **注入 skills**
    - 如果节点启用了 skills，会额外注入 skill 的 system 消息。
 4. **装入历史上下文**
@@ -244,6 +244,16 @@ GET /v1/sessions/{session_id}/events?after_seq=123
 2. **把 `handoff_progress` 当作过程提示，不要当最终答案。** 它更适合显示为“正在读取文件”“正在等待审批”之类的短状态。
 3. **维护好 `after_seq`。** 一旦某批事件已经成功处理，就立刻保存新的最大 `seq`。
 4. **可以使用 `source_inbound_seq` 做额外关联。** `outbound_message.payload.source_inbound_seq` 存在时，表示这条回复对应的是哪一条 inbound。
+
+### 4.5 全局 WebSocket `/v1/ws`
+
+实时接入用全局 WebSocket（按会话的 `/v1/sessions/{id}/ws` 已删除，按 `event.session_id` 自行过滤）。`clonoth_sdk` 的 `ClonothClient.ws_connect` / `EventRouter` 已实现以下协议。
+
+1. **鉴权**：`Authorization: Bearer <token>` 或 `?token=`；失败关闭码 4003。
+2. **首帧** `{"last_seq": N}`：`N=0` 只收实时；`N>0` 时先补发 `seq>N` 的历史事件（带 `"replayed": true`，不含 transient 事件），再转实时，不重不漏。补发里的审批、进度等旧事件建议只推进游标、不触发副作用。
+3. **`ping`**：空闲时每 30 秒一帧 `{"type": "ping"}`，忽略即可。
+4. **分片**：单个事件 UTF-8 超过 60 KiB 时拆成连续的 `{"type": "event_chunk", "id", "index", "count", "bytes", "data"}`，`data` 是该段字节的 base64（每段 32 KiB）；按 `index` 收齐 `count` 段后拼接解码得到原事件。超过 8 MiB 的事件只发占位 `{"type": "event_too_large", "seq", "session_id", "event_type", "bytes"}`。
+5. **`stream_gap`**：事件流不连续时发出后以 4010 关闭。`reason=subscriber_overflow`（本连接积压超过 2000 条或 8 MiB）时带原游标重连即可由补发找回；`reason=history_expired`（`last_seq` 之后的历史已轮转或超出扫描范围）带 `earliest_seq`、`latest_seq`，期间的事件无法找回，应把游标设为 `latest_seq` 后重连。
 
 
 ---

@@ -72,6 +72,16 @@ class OneBotSendNotStartedError(OneBotSendError):
         )
 
 
+class OneBotNotConnectedError(OneBotSendError):
+    """No QQ bot is connected (adapter just started, NapCat reconnecting); nothing was sent.
+
+    A transient state, not a contract violation: the outbox retries with backoff.
+    """
+
+    def __init__(self, message: str, *, cause: BaseException | None = None):
+        super().__init__(message, retryable=True, definitely_not_sent=True, cause=cause)
+
+
 class OneBotSendContractError(OneBotSendError):
     """Invalid local send request; retrying without changing inputs cannot help."""
 
@@ -367,7 +377,7 @@ async def protected_claim_send(
 def validate_send_request(bot: Any, target: Mapping[str, Any] | None) -> str:
     """Validate mandatory routing inputs and return the normalized target identity."""
     if bot is None:
-        raise OneBotSendContractError("OneBot send missing bot")
+        raise OneBotNotConnectedError("OneBot send: QQ bot not connected")
     if target is None:
         raise OneBotSendContractError("OneBot send missing target")
     return target_identity(target)
@@ -377,6 +387,9 @@ def classify_send_exception(exc: BaseException) -> OneBotSendError:
     """Classify known OneBot/NapCat failures by retry safety."""
     if isinstance(exc, OneBotSendError):
         return exc
+    # nonebot：连接已不在（ApiNotAvailable）或发帧时 WebSocket 已关（WebSocketClosed），请求都没发出去。
+    if any(cls.__name__ in ("ApiNotAvailable", "WebSocketClosed") for cls in type(exc).__mro__):
+        return OneBotNotConnectedError(f"OneBot connection unavailable: {type(exc).__name__}: {exc}", cause=exc)
     text = f"{getattr(exc, 'message', '') or ''} {getattr(exc, 'wording', '') or ''} {exc}".lower()
     ambiguous_timeout = "timeout" in text and (
         "sendmsg" in text

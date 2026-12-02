@@ -305,7 +305,7 @@ class TaskStoreMixin:
             session_info
             and not session_info.entry_node_id
             and not payload.get("dispatch_origin")
-            and self._is_switchable_entry_node(entry_node)
+            and not self.entry_node_error(entry_node)
         ):
             # Why: newly-created sessions may not yet know their frontend-selected
             # entry node. How: once an inbound is actually routed, copy the node
@@ -412,6 +412,9 @@ class TaskStoreMixin:
         _inbound_caller_node_id = str(payload.get("caller_node_id") or "").strip()
         if _inbound_caller_node_id:
             inbound_metadata["inbound_caller_node_id"] = _inbound_caller_node_id
+        if bool(payload.get("attachments_outbound_sent")):
+            # 子任务附件已由 Supervisor 直发，引擎侧 reply/finish 据此丢弃重发。
+            inbound_metadata["inbound_attachments_outbound_sent"] = True
         # [2026-05-29 方案C第一步] 为什么：dispatch 子任务的父频道不能再靠
         # agent: 字符串反解析。怎么改：在入口 task input 生成前准备结构化
         # dispatch 元数据，并把 parent_conversation_key 同步到 task_context。
@@ -895,6 +898,7 @@ class TaskStoreMixin:
                 task.worker_id = wid
                 task.updated_at = now
                 task.lease_expires_at = now + timedelta(seconds=lease_val)
+                task.input.pop("_route_pending", None)
                 self._event_task_snapshot("task_started", task)
                 return task.model_dump(mode="json")
             return None
@@ -908,6 +912,15 @@ class TaskStoreMixin:
             task = self.tasks.get(tid)
             if task is None:
                 return None
+            # 上次完成已记下结果但路由抛异常（engine 收到 500 会重交）：只允许
+            # 同一 worker 用已保存的结果重新路由；已提交的输出由 _output_committed 跳过。
+            route_pending = str(task.input.get("_route_pending") or "")
+            if route_pending:
+                if route_pending != wid:
+                    return None
+                self._route_completed_task_locked(task)
+                task.input.pop("_route_pending", None)
+                return task
             if self._task_terminal(task):
                 return task
             if task.worker_id and task.worker_id != wid and task.lease_expires_at and task.lease_expires_at > _now():
@@ -947,5 +960,8 @@ class TaskStoreMixin:
             # 在任务被裁剪/重启丢失后仍能报终态。见 SupervisorState._mark_child_session_terminal。
             self._mark_child_session_terminal(task)
             self._event_task_snapshot("task_completed", task, component="engine")
+            task.input.pop("_output_committed", None)
+            task.input["_route_pending"] = wid
             self._route_completed_task_locked(task)
+            task.input.pop("_route_pending", None)
             return task
