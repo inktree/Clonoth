@@ -56,6 +56,9 @@ class InboundMessageIn(BaseModel):
     session_id: str | None = None
     message_id: str | None = None
     text: str
+    # 用户原话（只用于展示，如监控页）。适配器在 text 里拼了上下文头（时间、身份、群聊记录）时
+    # 必须给出；缺省表示 text 本身就是用户原话（Web 等）。不进入模型上下文。
+    display_text: str | None = None
     attachments: list[dict[str, Any]] | None = None
     use_context: bool = True
     entry_node_id: str | None = None
@@ -285,54 +288,8 @@ class AdminStateOut(BaseModel):
     engine_runtime: dict[str, Any] = Field(default_factory=dict)
 
 
-class OpenAIConfigSecret(BaseModel):
-    base_url: str = "https://api.openai.com/v1"
-    api_key: str = ""
-    model: str = "gpt-4o-mini"
-
-
-class OpenAIConfigUpdateIn(BaseModel):
-    base_url: str | None = None
-    api_key: str | None = None
-    model: str | None = None
-
-
-class OpenAIConfigPublic(BaseModel):
-    base_url: str
-    model: str
-    api_key_present: bool
-    api_key: str
-
-
-class MimoAudioConfigSecret(BaseModel):
-    base_url: str = "https://api.xiaomimimo.com"
-    api_key: str = ""
-    asr_path: str = "/v1/chat/completions"
-    asr_model: str = "mimo-v2.5-asr"
-    asr_language: str = "auto"
-    tts_path: str = "/v1/chat/completions"
-    tts_model: str = "mimo-v2.5-tts"
-    tts_voice: str = "mimo_default"
-    tts_format: str = "wav"
-    timeout: str = "60"
-    ffmpeg_path: str = ""
-
-
-class MimoAudioConfigUpdateIn(BaseModel):
-    base_url: str | None = None
-    api_key: str | None = None
-    asr_path: str | None = None
-    asr_model: str | None = None
-    asr_language: str | None = None
-    tts_path: str | None = None
-    tts_model: str | None = None
-    tts_voice: str | None = None
-    tts_format: str | None = None
-    timeout: str | None = None
-    ffmpeg_path: str | None = None
-
-
-class MimoAudioConfigPublic(BaseModel):
+class AudioMimoPublic(BaseModel):
+    """audio.mimo（ASR 与 TTS 共用），已解析 ${ENV}，api_key 打码"""
     base_url: str
     api_key_present: bool
     api_key: str
@@ -347,65 +304,88 @@ class MimoAudioConfigPublic(BaseModel):
     ffmpeg_path: str
 
 
-class AppConfigSecret(BaseModel):
-    version: int = 1
-    provider: str = "openai"
-    openai: OpenAIConfigSecret = Field(default_factory=OpenAIConfigSecret)
-    mimo_audio: MimoAudioConfigSecret = Field(default_factory=MimoAudioConfigSecret)
+class AudioMimoUpdateIn(BaseModel):
+    base_url: str | None = None
+    api_key: str | None = None
+    asr_path: str | None = None
+    asr_model: str | None = None
+    asr_language: str | None = None
+    tts_path: str | None = None
+    tts_model: str | None = None
+    tts_voice: str | None = None
+    tts_format: str | None = None
+    timeout: str | None = None
+    ffmpeg_path: str | None = None
+
+
+class AudioRyzaOnnxPublic(BaseModel):
+    package_dir: str
+    device: str
+    default_voice: str
+    seed: int
+    idle_unload_sec: float
+    validate_hashes: bool
+
+
+class AudioRyzaOnnxUpdateIn(BaseModel):
+    package_dir: str | None = None
+    device: str | None = None
+    default_voice: str | None = None
+    seed: int | None = None
+    idle_unload_sec: float | None = None
+    validate_hashes: bool | None = None
+
+
+class AudioConfigPublic(BaseModel):
+    """data/config.yaml 的 audio 块；未配置的后端为 null"""
+    default: str = ""
+    mimo: AudioMimoPublic | None = None
+    ryza_onnx: AudioRyzaOnnxPublic | None = None
+
+
+class AudioConfigUpdateIn(BaseModel):
+    """部分更新；给出某后端的字段即启用该后端，remove 列出的后端被删除"""
+    default: str | None = None
+    mimo: AudioMimoUpdateIn | None = None
+    ryza_onnx: AudioRyzaOnnxUpdateIn | None = None
+    remove: list[str] = Field(default_factory=list)
+
+
+class ChannelSummary(BaseModel):
+    """渠道方案摘要（不含密钥）"""
+    id: str
+    name: str = ""
+    type: str = ""
+    model: str = ""
 
 
 class AppConfigPublic(BaseModel):
     version: int = 1
-    provider: str = "openai"
-    openai: OpenAIConfigPublic
-    mimo_audio: MimoAudioConfigPublic
-    # [2026-06-07] Why: the frontend Header needs to resolve the default model
-    # for any provider (not just the active one) when a node sets provider but
-    # leaves model empty. How: include a mapping of provider name → model.
-    # Purpose: displayModel can show the correct provider-specific model.
-    provider_models: dict[str, str] = Field(default_factory=dict)
+    main_model: str = ""
+    channels: list[ChannelSummary] = Field(default_factory=list)
+    audio: AudioConfigPublic
 
 
-class ProviderConfigPublic(BaseModel):
-    """单个渠道的公开配置（api_key 脱敏）"""
-    base_url: str = ""
-    model: str = ""
-    api_key_present: bool = False
-    api_key_redacted: str = ""
-
-
-class ProvidersResponse(BaseModel):
-    """所有渠道配置响应"""
-    active_provider: str = "openai"
-    providers: dict[str, ProviderConfigPublic] = Field(default_factory=dict)
-    fallbacks: list[dict[str, Any]] = Field(default_factory=list)
-
-
-class ProviderUpdateIn(BaseModel):
-    """更新渠道请求（部分更新）"""
+class ChannelUpdateIn(BaseModel):
+    """新建/更新渠道（部分更新）；api_key 留空保留原值；enabled=False 关闭该角色"""
+    name: str | None = None
+    type: str | None = None
     base_url: str | None = None
     api_key: str | None = None
     model: str | None = None
-
-
-class ActiveProviderIn(BaseModel):
-    """切换活跃渠道"""
-    provider: str
-
-
-class FallbackEntryIn(BaseModel):
-    """备用链编辑器的一项。api_key 留空保留 source_index 指向的原条目的 key。"""
-    provider: str
-    model: str
-    base_url: str = ""
-    api_key: str = ""
+    enabled: bool | None = None
     clear_api_key: bool = False
-    source_index: int | None = None
+    copy_key_from: str | None = None  # 新渠道未填密钥时，沿用该渠道的密钥
+
+
+class MainModelIn(BaseModel):
+    """修改主模型（聊天命令用）"""
+    model: str
 
 
 class FallbacksUpdateIn(BaseModel):
-    """更新 fallback 链"""
-    fallbacks: list[FallbackEntryIn]
+    """某角色备用链路的顺序（渠道 id 列表）"""
+    fallbacks: list[str]
 
 
 class ModelVisionIn(BaseModel):
@@ -414,12 +394,23 @@ class ModelVisionIn(BaseModel):
     vision: bool
 
 
-class SystemModelUpdateIn(BaseModel):
-    """更新 system_models.<slot>；None 保持不变，空字符串清除"""
-    provider: str | None = None
+class ChannelRefUpdateIn(BaseModel):
+    """node_models.<node>；None 保持不变，空字符串清除"""
+    channel: str | None = None
     model: str | None = None
-    base_url: str | None = None
-    api_key: str | None = None
+
+
+class ChannelModelsIn(BaseModel):
+    """拉取模型列表：已保存渠道用 channel；表单草稿用 type/base_url/api_key（api_key 空时取 channel 的）"""
+    channel: str = ""
+    type: str = ""
+    base_url: str = ""
+    api_key: str = ""
+
+
+class ChannelTestIn(BaseModel):
+    """测试已保存的渠道；model 非空时改测该模型（如节点单独指定的模型）。密钥只用已保存的。"""
+    model: str = ""
 
 
 class ConfigReloadOut(BaseModel):

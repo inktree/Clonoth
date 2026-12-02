@@ -4,25 +4,28 @@
 // tool schemas, and MCP connection data. How: read snapshots from the settings
 // selection store and render small Chinese summaries. Purpose: each tab can keep its
 // main workflow focused while the right rail provides reference details.
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 
 // [2026-06-02] Add raw MCP and schedule endpoints for the right-panel form editors.
 // Why: the second editable Settings batch saves selected MCP clients and schedules
 // through full raw YAML reloads. How: import only the existing raw read/write wrappers
 // alongside the earlier node, skill, and tool helpers. Purpose: the panel can update
 // one selected item without introducing new API contracts or touching other panels.
-import { getNodeRaw, getSchedulesRaw, getToolRaw, reloadTools, updateNodeRaw, updateSchedulesRaw, updateToolRaw } from '../../../api/supervisorClient';
+import { getChannels, getNodeRaw, getSchedulesRaw, updateNodeModel, type ChannelsResponse, getToolRaw, reloadTools, updateNodeRaw, updateSchedulesRaw, updateToolRaw } from '../../../api/supervisorClient';
 // [2026-06-02] Use shared lightweight structured YAML helpers in the two requested panels.
 // Why: MCP clients and automation schedules already have parse and serialize helpers
 // that preserve the expected config shape. How: import the form state types and
 // parser/serializer functions from settingsStructuredConfig. Purpose: the new forms
 // can edit structured fields while writing valid raw YAML back to Supervisor.
 import { parseNodeConfig, parseSchedules, serializeNodeConfig, serializeSchedules, type NodeConfigFormState, type NodeConfigType, type ScheduleFormState, type ToolAccessMode } from '../settingsStructuredConfig';
+import { useUnsavedChanges } from '../../../hooks/useUnsavedChanges';
 import { useSettingsSelectionStore } from '../../../store/settingsSelectionStore';
 import { useSettingsStore } from '../../../store/settingsStore';
 import { errorText, notify } from '../../../store/toastStore';
 import { inferToolRisk, riskClassName, riskLabel } from '../../../utils/toolRisk';
 import { YamlEditor } from '../../common';
+import { NodeModelCard } from '../pages/NodeModelCard';
+import { openPromptsPage } from '../pages/promptsRoute';
 
 const PanelShell = ({ title, eyebrow, children }: { title: string; eyebrow?: string; children: ReactNode }) => (
   <section className="flex h-full min-h-0 flex-col overflow-y-auto p-3">
@@ -51,15 +54,13 @@ const EMPTY_NODE_CONFIG_FORM: NodeConfigFormState = {
   name: '',
   description: '',
   type: 'ai',
-  model: '',
-  provider: '',
   memory_book: '',
   persistent: false,
   delegate_targetsText: '',
   tool_access_mode: 'all',
   tool_access_allowText: '',
   tool_access_denyText: '',
-  prompt: '',
+  preset: '',
 };
 
 export const SystemSettingsRightPanel = () => {
@@ -103,16 +104,22 @@ export const ApprovalsSettingsRightPanel = () => {
 
 export const AgentsSettingsRightPanel = () => {
   const adminToken = useSettingsStore(state => state.adminToken);
-  const providerModels = useSettingsStore(state => state.providerModels);
-  const registeredProviders = Object.keys(providerModels);
+  const [channelData, setChannelData] = useState<ChannelsResponse | null>(null);
   const node = useSettingsSelectionStore(state => state.selectedNode);
   const [nodeYaml, setNodeYaml] = useState('');
+  // 最近一次加载/保存成功的 YAML；表单与原始 YAML 都与它比较判断是否有未保存修改。
+  const [savedNodeYaml, setSavedNodeYaml] = useState('');
   const [nodeConfigForm, setNodeConfigForm] = useState<NodeConfigFormState>(EMPTY_NODE_CONFIG_FORM);
   const [nodeYamlEditable, setNodeYamlEditable] = useState(false);
   const [nodeYamlLoading, setNodeYamlLoading] = useState(false);
   const [nodeYamlSaving, setNodeYamlSaving] = useState(false);
   // Persistent load-state text (missing token / load failure); action feedback uses notify.
   const [nodeLoadError, setNodeLoadError] = useState('');
+  const savedNodeForm = useMemo(
+    () => (nodeYamlEditable && node ? JSON.stringify(parseNodeConfig(savedNodeYaml, node.id)) : ''),
+    [nodeYamlEditable, node, savedNodeYaml],
+  );
+  useUnsavedChanges(nodeYamlEditable && (nodeYaml !== savedNodeYaml || JSON.stringify(nodeConfigForm) !== savedNodeForm));
 
   const updateNodeConfigForm = (patch: Partial<NodeConfigFormState>) => {
     // [2026-06-02] Apply small form patches instead of editing raw YAML directly.
@@ -120,6 +127,17 @@ export const AgentsSettingsRightPanel = () => {
     // How: merge individual field changes into the parsed form state. Purpose: saving
     // can serialize the full form back into the selected node YAML.
     setNodeConfigForm((current) => ({ ...current, ...patch }));
+  };
+
+  useEffect(() => {
+    if (!adminToken) return;
+    getChannels(adminToken).then(setChannelData).catch(() => setChannelData(null));
+  }, [adminToken, node?.id]);
+
+  const saveNodeModel = async (ref: { channel: string; model: string }) => {
+    if (!adminToken || !node) return;
+    await updateNodeModel(adminToken, node.id, ref);
+    setChannelData(await getChannels(adminToken));
   };
 
   useEffect(() => {
@@ -143,6 +161,7 @@ export const AgentsSettingsRightPanel = () => {
       .then((raw) => {
         if (cancelled) return;
         setNodeYaml(raw);
+        setSavedNodeYaml(raw);
         setNodeConfigForm(parseNodeConfig(raw, node.id));
         setNodeYamlEditable(true);
       })
@@ -171,6 +190,7 @@ export const AgentsSettingsRightPanel = () => {
       const nextYaml = serializeNodeConfig(nodeYaml, nodeConfigForm);
       await updateNodeRaw(adminToken, node.id, nextYaml);
       setNodeYaml(nextYaml);
+      setSavedNodeYaml(nextYaml);
       setNodeConfigForm(parseNodeConfig(nextYaml, node.id));
       window.dispatchEvent(new Event('settings:nodes-updated'));
       notify.success('节点配置已保存。变更将在下次任务创建时生效，或重载配置后立即生效。');
@@ -191,6 +211,7 @@ export const AgentsSettingsRightPanel = () => {
       // successful write. Purpose: advanced edits remain possible without making raw
       // YAML the default editing surface.
       await updateNodeRaw(adminToken, node.id, nodeYaml);
+      setSavedNodeYaml(nodeYaml);
       setNodeConfigForm(parseNodeConfig(nodeYaml, node.id));
       window.dispatchEvent(new Event('settings:nodes-updated'));
       notify.success('节点 YAML 已保存。');
@@ -234,25 +255,15 @@ export const AgentsSettingsRightPanel = () => {
                     <option value="router">router</option>
                   </select>
                 </label>
-                <label className="block">
-                  <span className={STRUCTURED_LABEL_CLASS}>模型</span>
-                  <input className={STRUCTURED_INPUT_CLASS} onChange={(event) => updateNodeConfigForm({ model: event.target.value })} value={nodeConfigForm.model} />
-                </label>
-                <label className="block">
-                  <span className={STRUCTURED_LABEL_CLASS}>供应商（渠道），可选</span>
-                  <select
-                    className={STRUCTURED_INPUT_CLASS}
-                    onChange={(event) => updateNodeConfigForm({ provider: event.target.value })}
-                    value={nodeConfigForm.provider}
-                  >
-                    <option value="">默认（继承全局）</option>
-                    {registeredProviders.map(name => (
-                      <option key={name} value={name}>
-                        {name}{providerModels[name] ? ` — ${providerModels[name]}` : ''}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                {nodeConfigForm.type === 'ai' && channelData && (
+                  <NodeModelCard
+                    channels={channelData.channels}
+                    description="这个节点用哪个渠道和模型；都留空 = 主模型。"
+                    onSave={saveNodeModel}
+                    title="节点模型"
+                    value={channelData.node_models[nodeConfigForm.id]}
+                  />
+                )}
                 <label className="block">
                   <span className={STRUCTURED_LABEL_CLASS}>记忆簿，可选</span>
                   <input className={STRUCTURED_INPUT_CLASS} onChange={(event) => updateNodeConfigForm({ memory_book: event.target.value })} value={nodeConfigForm.memory_book} />
@@ -261,10 +272,15 @@ export const AgentsSettingsRightPanel = () => {
                   <span>持久化</span>
                   <input checked={nodeConfigForm.persistent} onChange={(event) => updateNodeConfigForm({ persistent: event.target.checked })} type="checkbox" />
                 </label>
-                <label className="block">
-                  <span className={STRUCTURED_LABEL_CLASS}>系统提示词</span>
-                  <textarea className={`${STRUCTURED_INPUT_CLASS} min-h-[12rem]`} onChange={(event) => updateNodeConfigForm({ prompt: event.target.value })} rows={12} value={nodeConfigForm.prompt} />
-                </label>
+                {nodeConfigForm.type === 'ai' && (
+                  <div className="block">
+                    <span className={STRUCTURED_LABEL_CLASS}>系统提示词</span>
+                    <p className="flex flex-wrap items-center gap-2 border border-[var(--duties-border)] bg-[var(--duties-bg)] p-2 text-[var(--duties-secondary)]">
+                      <span>当前预设：<span className="font-mono text-[var(--duties-text)]">{nodeConfigForm.preset || nodeConfigForm.id}</span></span>
+                      <button className="underline hover:text-[var(--duties-text)]" onClick={() => openPromptsPage(nodeConfigForm.preset || nodeConfigForm.id)} type="button">（切换 / 编辑）</button>
+                    </p>
+                  </div>
+                )}
                 <label className="block">
                   <span className={STRUCTURED_LABEL_CLASS}>委派目标，使用英文逗号分隔</span>
                   <input className={STRUCTURED_INPUT_CLASS} onChange={(event) => updateNodeConfigForm({ delegate_targetsText: event.target.value })} value={nodeConfigForm.delegate_targetsText} />
@@ -317,12 +333,14 @@ export const ToolsSettingsRightPanel = () => {
   const adminToken = useSettingsStore(state => state.adminToken);
   const tool = useSettingsSelectionStore(state => state.selectedTool);
   const [toolScript, setToolScript] = useState('');
+  const [savedToolScript, setSavedToolScript] = useState('');
   const [toolScriptLoaded, setToolScriptLoaded] = useState(false);
   const [toolScriptLoading, setToolScriptLoading] = useState(false);
   const [toolScriptSaving, setToolScriptSaving] = useState(false);
   const [toolReloading, setToolReloading] = useState(false);
   // Persistent load-state text (missing token / load failure); action feedback uses notify.
   const [toolLoadError, setToolLoadError] = useState('');
+  useUnsavedChanges(toolScriptLoaded && toolScript !== savedToolScript);
 
   useEffect(() => {
     let cancelled = false;
@@ -344,6 +362,7 @@ export const ToolsSettingsRightPanel = () => {
       .then((raw) => {
         if (cancelled) return;
         setToolScript(raw);
+        setSavedToolScript(raw);
         setToolScriptLoaded(true);
       })
       .catch((error) => {
@@ -369,6 +388,7 @@ export const ToolsSettingsRightPanel = () => {
       // script and dispatch settings:tools-updated after success. Purpose: the tool
       // list can refresh after a raw script save without requiring an engine restart.
       await updateToolRaw(adminToken, tool.name, toolScript);
+      setSavedToolScript(toolScript);
       window.dispatchEvent(new Event('settings:tools-updated'));
       notify.success('工具脚本已保存。');
     } catch (error) {

@@ -63,11 +63,7 @@ ENTRY_NODE_ID = _env_str("CLONOTH_ENTRY_NODE", "qq.orchestrator")
 ALLOWED_GROUPS: list[int] = _parse_qq_id_list(os.environ.get("CLONOTH_ALLOWED_GROUPS", ""))
 
 # QQ 审批管理员：只有这些用户能批准/拒绝审批、使用管理命令；为空时所有审批直接拒绝。
-# 兼容旧配置：未设置 CLONOTH_ADMIN_QQ_USERS 时沿用 CLONOTH_QQ_SUPERUSERS
-# （runtime.yaml 的 supervisor.process_manager.onebot_superusers 会被传成该变量）。
-ADMIN_QQ_USERS: list[int] = _parse_qq_id_list(
-    os.environ.get("CLONOTH_ADMIN_QQ_USERS", "") or os.environ.get("CLONOTH_QQ_SUPERUSERS", "")
-)
+ADMIN_QQ_USERS: list[int] = _parse_qq_id_list(os.environ.get("CLONOTH_ADMIN_QQ_USERS", ""))
 
 # 私聊白名单。为空、或写了“好友/friend”时，已通过好友请求的用户也可私聊。
 _raw_private_users = os.environ.get("CLONOTH_ALLOWED_PRIVATE_USERS", "")
@@ -99,14 +95,10 @@ CUSTOM_FACE_PROMPT_LIMIT = _env_int("ONEBOT_CUSTOM_FACE_PROMPT_LIMIT", 200, min_
 # 旧 bqbs.txt 顺序别名文件（可选）。生产环境用 ONEBOT_CUSTOM_EMOJI_INDEX_PATH，新部署用 CLONOTH_BQBS_PATH。
 BQBS_PATH = _env_str("ONEBOT_CUSTOM_EMOJI_INDEX_PATH") or _env_str("CLONOTH_BQBS_PATH")
 
-# ---- 触发与上下文 -------------------------------------------------------------
-# 群聊触发模式：mention_only（默认，只 @Bot）、prefix（@Bot 或前缀）、all（所有消息）。
-GROUP_TRIGGER = _env_str("ONEBOT_GROUP_TRIGGER", "mention_only").lower()
-TRIGGER_PREFIXES = tuple(p for p in os.environ.get("ONEBOT_TRIGGER_PREFIXES", "!,！,/，/").split(",") if p)
-
+# ---- 上下文 -------------------------------------------------------------------
+# 触发方式、分段、合并转发、回执表情等交互行为在 data/config.yaml 的 qq: 段（behavior.py）。
 GROUP_HISTORY_MAX = _env_int("ONEBOT_GROUP_HISTORY_MAX", 20, min_value=0)
 HISTORY_TEXT_LIMIT = _env_int("ONEBOT_HISTORY_TEXT_LIMIT", 400, min_value=50)
-QQ_MESSAGE_LIMIT = _env_int("ONEBOT_QQ_MESSAGE_LIMIT", 4300, min_value=500)
 
 # 合并转发展开：递归深度、总条数与总字数上限。
 ENABLE_FORWARD_MSG_INPUT = _env_bool("ONEBOT_ENABLE_FORWARD_MSG_INPUT", True)
@@ -132,31 +124,6 @@ REPLY_ATTACHMENT_CACHE_FILE = _env_str(
     "ONEBOT_REPLY_ATTACHMENT_CACHE_FILE",
     os.path.join(CLONOTH_WORKSPACE, "data", "cache", "onebot_reply_attachments.json"),
 )
-
-# ---- 出站 ---------------------------------------------------------------------
-# 多图合并转发：NapCat 逐张发送更稳且不阻塞同一条 WS，默认关闭。
-ENABLE_IMAGE_FORWARD_MERGE = _env_bool("ONEBOT_ENABLE_IMAGE_FORWARD_MERGE", False)
-IMAGE_FORWARD_MERGE_THRESHOLD = _env_int("ONEBOT_IMAGE_FORWARD_MERGE_THRESHOLD", 2, min_value=2, max_value=16)
-IMAGE_FORWARD_MERGE_NICKNAME = _env_str("ONEBOT_IMAGE_FORWARD_MERGE_NICKNAME", "Clonoth")
-
-# Markdown 样式剥离：默认剥离 *斜体* / **粗体** 的星号，不把下划线当 Markdown（保留 user_id 等原文）。
-STRIP_MARKDOWN_ASTERISK_STYLES = _env_bool("ONEBOT_STRIP_MARKDOWN_ASTERISK_STYLES", True)
-STRIP_MARKDOWN_UNDERSCORE_STYLES = _env_bool("ONEBOT_STRIP_MARKDOWN_UNDERSCORE_STYLES", False)
-
-ENABLE_REACTIONS = _env_bool("ONEBOT_ENABLE_REACTIONS", True)
-REPLY_TO_TRIGGER = _env_bool("ONEBOT_REPLY_TO_TRIGGER", True)
-
-# ---- 排队与抢占 ---------------------------------------------------------------
-ENABLE_QQ_QUEUE = _env_bool("ONEBOT_ENABLE_QQ_QUEUE", False)
-QQ_QUEUE_INTERVAL = _env_float("ONEBOT_QQ_QUEUE_INTERVAL", 2.0, min_value=0.0)
-QQ_QUEUE_REPLY_TIMEOUT = _env_float("ONEBOT_QQ_QUEUE_REPLY_TIMEOUT", 120.0, min_value=1.0)
-# 多 worker + 默认不等待回复，避免单个慢任务阻塞 QQ 聊天。
-QQ_QUEUE_WORKERS = _env_int("ONEBOT_QQ_QUEUE_WORKERS", 4, min_value=1, max_value=32)
-QQ_QUEUE_WAIT_FOR_REPLY = _env_bool("ONEBOT_QQ_QUEUE_WAIT_FOR_REPLY", False)
-# 抢占需显式开启；默认新消息创建新 inbound 并行处理。
-ENABLE_PREEMPT = _env_bool("ONEBOT_ENABLE_PREEMPT", False)
-ENABLE_AUTO_LIKE = _env_bool("ONEBOT_ENABLE_AUTO_LIKE", False)
-AUTO_LIKE_TIMES = _env_int("ONEBOT_AUTO_LIKE_TIMES", 10, min_value=1, max_value=20)
 
 # ---- 自然语言转发 Bridge ------------------------------------------------------
 # AI 通过 qq_forward 工具经本地 HTTP Bridge 调用 Bot 进程转发消息；真实群号/QQ 号只留在 Bot 进程内。
@@ -187,12 +154,5 @@ ONEBOT_IDEMPOTENCY_MAX_ITEMS = _env_int("ONEBOT_IDEMPOTENCY_MAX_ITEMS", 50_000, 
 
 # ---- 语音输入与语音回复 -------------------------------------------------------
 ONEBOT_VOICE_INPUT = _env_bool("CLONOTH_ONEBOT_VOICE_INPUT", True)
-ONEBOT_VOICE_REPLY = _env_bool("CLONOTH_ONEBOT_VOICE_REPLY", False)
-ONEBOT_VOICE_REPLY_ON_VOICE_INPUT = _env_bool("CLONOTH_ONEBOT_VOICE_REPLY_ON_VOICE_INPUT", True)
-ONEBOT_VOICE_REPLY_AUTO_ON_TEXT = _env_bool("CLONOTH_ONEBOT_VOICE_REPLY_AUTO_ON_TEXT", True)
-ONEBOT_VOICE_REPLY_PRIVATE = _env_bool("CLONOTH_ONEBOT_VOICE_REPLY_PRIVATE", True)
-ONEBOT_VOICE_REPLY_GROUP = _env_bool("CLONOTH_ONEBOT_VOICE_REPLY_GROUP", True)
 ONEBOT_DELETE_AUDIO_AFTER_USE = _env_bool("CLONOTH_ONEBOT_DELETE_AUDIO_AFTER_USE", True)
 ONEBOT_TTS_FORMAT = _env_str("CLONOTH_ONEBOT_TTS_FORMAT", "wav")
-ONEBOT_TTS_VOICE = _env_str("CLONOTH_ONEBOT_TTS_VOICE")
-ONEBOT_TTS_INSTRUCTION = _env_str("CLONOTH_ONEBOT_TTS_INSTRUCTION")

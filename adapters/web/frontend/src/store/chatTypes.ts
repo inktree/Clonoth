@@ -90,6 +90,8 @@ export interface ChatStoreState extends ChatState {
   historyLoadedCount: number;
   historyTotal: number;
   isLoadingMoreHistory: boolean;
+  // 实时流丢了这些会话的事件（event_too_large 不下发正文）：切换过去时必须重新拉取历史。
+  staleConversationIds: Readonly<Record<string, true>>;
 
   selectConversation: (id: string) => void;
   selectChildNodes: (conversationId: string) => ChildNodeState[];
@@ -97,7 +99,8 @@ export interface ChatStoreState extends ChatState {
   createConversation: () => string;
   deleteConversation: (id: string) => void;
   renameConversation: (id: string, newTitle: string) => void;
-  sendMessage: (text: string, attachments?: any[], entryNodeId?: string, providerOverride?: Record<string, unknown> | null) => Promise<void>;
+  /** 发往新会话时入口节点按 settingsStore.newConversationEntryNodeId 取；已有会话或子会话不指定入口。 */
+  sendMessage: (text: string, attachments?: any[], providerOverride?: Record<string, unknown> | null) => Promise<void>;
   retryMessage: (messageId: string, newText?: string) => Promise<void>;
   cancelCurrentTask: () => Promise<void>;
   preemptCurrentTask: (message: string, attachments?: Attachment[]) => Promise<void>;
@@ -240,7 +243,7 @@ export function createConversationMeta(id = createConversationId(), sessionId = 
   return { id, sessionId, title: '新对话', updatedAt: timestamp };
 }
 
-export function createStoreBase(): Pick<ChatStoreState, 'conversations' | 'activeConversationId' | 'isGenerating' | 'connectionStatus' | 'generatingBySession' | 'activeTaskBySession' | 'childNodes' | 'viewingChildSessionId' | 'viewingChildTitle' | 'viewingChildConversationKey' | 'viewingChildTaskId' | 'childSessionMessages' | 'childSessionEmpty' | 'taskActivities' | 'contextUsage' | 'contextUsageBySession' | 'historyFullyLoaded' | 'historyLoadedCount' | 'historyTotal' | 'isLoadingMoreHistory'> {
+export function createStoreBase(): Pick<ChatStoreState, 'conversations' | 'activeConversationId' | 'isGenerating' | 'connectionStatus' | 'generatingBySession' | 'activeTaskBySession' | 'childNodes' | 'viewingChildSessionId' | 'viewingChildTitle' | 'viewingChildConversationKey' | 'viewingChildTaskId' | 'childSessionMessages' | 'childSessionEmpty' | 'taskActivities' | 'contextUsage' | 'contextUsageBySession' | 'historyFullyLoaded' | 'historyLoadedCount' | 'historyTotal' | 'isLoadingMoreHistory' | 'staleConversationIds'> {
 
   return {
     conversations: [],
@@ -263,6 +266,7 @@ export function createStoreBase(): Pick<ChatStoreState, 'conversations' | 'activ
     historyLoadedCount: 0,
     historyTotal: 0,
     isLoadingMoreHistory: false,
+    staleConversationIds: {},
   };
 }
 

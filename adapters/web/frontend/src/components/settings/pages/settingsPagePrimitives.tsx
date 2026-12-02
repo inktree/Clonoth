@@ -4,13 +4,16 @@
 // Purpose: new pages stay readable while preserving the existing Duties visual style.
 import type { ReactNode } from 'react';
 
-export const PageShell = ({ children }: { children: ReactNode }) => (
-  <section className="h-full min-h-0 overflow-y-auto p-4 sm:p-6">
-    <div className="mx-auto max-w-4xl space-y-5">{children}</div>
+// [2026-12-01] 详情页内容区水平居中：内边距取 --duties-page-inset，宽度上限取 --duties-page-max（表格类 wide 取
+// --duties-page-max-wide），三个值都只在 styles/index.css 定义；iframe 插件页经 themeBridge 读同一组变量。
+// 顶栏标题不在这里，由 layout/HeaderBar 左对齐。
+export const PageShell = ({ children, wide = false }: { children: ReactNode; wide?: boolean }) => (
+  <section className="h-full min-h-0 overflow-y-auto p-[var(--duties-page-inset)]">
+    <div className={`mx-auto ${wide ? 'max-w-[var(--duties-page-max-wide)]' : 'max-w-[var(--duties-page-max)]'} space-y-5`}>{children}</div>
   </section>
 );
 
-export const PageHeader = ({ eyebrow = '设置', title, description }: { eyebrow?: string; title: string; description: string }) => (
+export const PageHeader = ({ eyebrow = '设置', title, description }: { eyebrow?: string; title: string; description: ReactNode }) => (
   <header>
     <p className="font-mono text-[0.6rem] uppercase tracking-[0.22em] text-[var(--duties-tertiary)]">{eyebrow}</p>
     <h1 className="mt-2 font-mono text-xl font-semibold tracking-[-0.04em]">{title}</h1>

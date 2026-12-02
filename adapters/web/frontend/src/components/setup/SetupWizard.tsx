@@ -3,7 +3,7 @@
 // Guides the user through configuring their first LLM provider.
 import { useState } from 'react';
 
-import { getAppConfig, setActiveProvider, upsertProvider } from '../../api/supervisorClient';
+import { getAppConfig, upsertChannel } from '../../api/supervisorClient';
 import { useSettingsStore } from '../../store/settingsStore';
 import { Button } from '../common';
 
@@ -37,13 +37,12 @@ const PRESETS: Record<string, { label: string; base_url: string; model: string; 
 };
 
 export const SetupWizard = () => {
-  const { adminToken, setGlobalConfig } = useSettingsStore();
+  const { adminToken, setChannelConfig } = useSettingsStore();
   const [step, setStep] = useState<Step>('provider');
   const [providerKey, setProviderKey] = useState('');
   const [baseUrl, setBaseUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [model, setModel] = useState('');
-  const [providerName, setProviderName] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -52,7 +51,6 @@ export const SetupWizard = () => {
     setProviderKey(key);
     setBaseUrl(preset.base_url);
     setModel(preset.model);
-    setProviderName(key === 'custom' ? '' : key);
     setApiKey('');
     setError('');
     setStep('config');
@@ -60,26 +58,21 @@ export const SetupWizard = () => {
 
   const handleSave = async () => {
     if (!adminToken) return;
-    const name = providerName.trim() || providerKey;
-    if (!name) { setError('请输入渠道名称'); return; }
     if (!apiKey.trim()) { setError('请输入 API Key'); return; }
 
     setSaving(true);
     setError('');
     try {
-      await upsertProvider(adminToken, name, {
+      // The first channel is the main model; custom endpoints speak OpenAI format.
+      await upsertChannel(adminToken, 'main', {
+        name: '主模型',
+        type: providerKey === 'custom' ? 'openai' : providerKey,
         base_url: baseUrl.trim(),
         api_key: apiKey.trim(),
         model: model.trim(),
       });
-      await setActiveProvider(adminToken, name);
-      // Refresh global config so the app picks up the new provider
       const config = await getAppConfig();
-      setGlobalConfig(
-        config.openai?.model || '',
-        config.openai?.base_url || '',
-        config.provider_models || {},
-      );
+      setChannelConfig(config.channels || []);
       setStep('done');
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败');
@@ -145,20 +138,6 @@ export const SetupWizard = () => {
                 ← 返回选择
               </button>
 
-              {providerKey === 'custom' && (
-                <div>
-                  <label className="block text-[0.65rem] text-[var(--duties-tertiary)] mb-1">
-                    渠道名称
-                  </label>
-                  <input
-                    className="w-full border border-[var(--duties-border)] bg-transparent px-3 py-2 font-mono text-sm text-[var(--duties-text)] outline-none focus:border-[var(--duties-text)]"
-                    onChange={(e) => setProviderName(e.target.value)}
-                    placeholder="my-provider"
-                    value={providerName}
-                  />
-                </div>
-              )}
-
               <div>
                 <label className="block text-[0.65rem] text-[var(--duties-tertiary)] mb-1">
                   Base URL
@@ -196,7 +175,7 @@ export const SetupWizard = () => {
                 />
               </div>
 
-              {error && <p className="text-xs text-red-500">{error}</p>}
+              {error && <p className="text-xs text-[var(--duties-danger)]">{error}</p>}
 
               <Button
                 className="w-full mt-2"

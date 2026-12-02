@@ -3,27 +3,27 @@ from __future__ import annotations
 
 import logging
 from .config import CLONOTH_WORKSPACE
-from .config import ENABLE_IMAGE_FORWARD_MERGE
-from .config import ENABLE_REACTIONS
 from .config import IMAGE_DOWNLOAD_TIMEOUT
-from .config import IMAGE_FORWARD_MERGE_NICKNAME
-from .config import IMAGE_FORWARD_MERGE_THRESHOLD
 from .config import IMAGE_MAX_BYTES
 from .config import ONEBOT_IDEMPOTENCY_FALLBACK_SENT_TTL_SECONDS
-from .config import STRIP_MARKDOWN_ASTERISK_STYLES
-from .config import STRIP_MARKDOWN_UNDERSCORE_STYLES
 from .emoji_handler import process_emojis
 from .send_contract import IdempotencyClaim
 from .send_contract import IdempotencyOwnershipError
+from .send_contract import OneBotAmbiguousAckError
 from .send_contract import OneBotAttachmentBatchError
+from .send_contract import OneBotNotConnectedError
 from .send_contract import OneBotSendContractError
+from .send_contract import OneBotSendError
 from .send_contract import OutboundSendContext
 from .send_contract import classify_send_exception
 from .send_contract import image_content_identity
 from .send_contract import make_idempotency_key
 from .send_contract import protected_claim_send
 from .send_contract import validate_send_request
-from nonebot import get_bot
+from clonoth_qq_behavior import Notices
+from clonoth_qq_behavior import Pacing
+from clonoth_qq_behavior import QQBehavior
+from nonebot import get_bots
 from nonebot.adapters.onebot.v11 import Bot
 from nonebot.adapters.onebot.v11 import Message
 from nonebot.adapters.onebot.v11 import MessageSegment
@@ -42,7 +42,7 @@ import re
 import time
 import uuid
 
-from . import anon, approval, commands, history, inbound_attachments, profiles, state, voice
+from . import anon, approval, behavior, commands, history, inbound_attachments, profiles, reply_layout, state, voice
 
 logger = logging.getLogger("nonebot.plugin.clonoth_agent")
 
@@ -84,14 +84,24 @@ def _target_from_platform_data(platform_data: Dict[str, Any]) -> Optional[Dict[s
     return None
 
 
-def _get_fallback_bot() -> Optional[Bot]:
-    """获取 fallback 发送用 Bot；EventRouter 可能在 matcher 外触发回调。"""
-    if state._last_bot is not None:
-        return state._last_bot
-    try:
-        return get_bot()
-    except Exception:
-        return None
+def _live_bot(preferred: Optional[Bot] = None) -> Optional[Bot]:
+    """当前在线的 Bot，只认 nonebot 的在线表（断线即移除，重连是新对象）。
+
+    trigger、会话表里存的 Bot 只用来认账号：按 self_id 取在线的那个，断线期间为 None，
+    重连后拿到新对象；不指定账号时取任一在线 Bot。存下来的旧对象从不直接用来发送。
+    """
+    bots = get_bots()
+    if preferred is not None:
+        return bots.get(str(getattr(preferred, "self_id", "")))
+    return next(iter(bots.values()), None)
+
+
+def _require_bot(preferred: Optional[Bot], where: str) -> Bot:
+    """投递用的在线 Bot；没有说明 Bot 未连接（刚重启 / NapCat 断线），按可重试失败处理。"""
+    bot = _live_bot(preferred)
+    if bot is None:
+        raise OneBotNotConnectedError(f"{where}: QQ bot not connected")
+    return bot
 
 
 async def _inline_emoji_segments(
@@ -167,13 +177,6 @@ def _message_from_processed_segments(segments: List[Dict[str, Any]]) -> Message:
             if qq_id:
                 message_segments.append(MessageSegment.at(qq_id))
     return Message(message_segments)
-
-
-def _mark_qq_reply_finished(conversation_key: str) -> None:
-    for key in {conversation_key, state.ANON.real_conversation_key(conversation_key)}:
-        event = state._qq_waiting_replies.get(key)
-        if event is not None:
-            event.set()
 
 
 def _message_dedup_text(message: Any) -> str:
@@ -616,6 +619,7 @@ async def _send_split_text(
     *,
     source_attachments: List[Dict[str, Any]] | None = None,
     send_context: OutboundSendContext | None = None,
+    cfg: QQBehavior,
 ) -> bool:
     """按 [SPLIT] 拆分文本，并把每段回复绑定到本轮来源图片。
 
@@ -633,19 +637,30 @@ async def _send_split_text(
     # 2026-05-01 修改原因：文本拆分逻辑对群聊和私聊相同，实际发送交给
     # _send_qq_message 处理，确保私聊也能复用表情替换和分段发送能力。
     sent_any = False
-    parts = text.split(state._SPLIT_SIGNAL) if text else []
-    for index, raw_part in enumerate(parts):
-        part = approval.truncate_qq_text(raw_part.strip())
-        if not part:
-            continue
+    parts = reply_layout.plan_units(text, cfg)
+    identity_prefix = ""
+    if reply_layout.use_forward(parts, cfg.forward, target_type=str(target.get("type") or "")):
+        try:
+            return await _send_units_as_forward(
+                bot, target, parts, source_attachments=source_attachments, send_context=send_context, cfg=cfg,
+            )
+        except OneBotSendError as exc:
+            # 结果不明或可重试：交给 SDK（死信 / 重试），不回退，避免重复。
+            if exc.retryable or isinstance(exc, OneBotAmbiguousAckError):
+                raise
+            # 提交前即确定失败（如 NapCat 不支持该 API）：本次调用内回退为分段发送，身份独立。
+            logger.warning("onebot_forward_fallback units=%s error=%s", len(parts), exc)
+            identity_prefix = "fallback:"
+    pacer = _Pacer(cfg.pacing)
+    for index, part in enumerate(parts):
         segments = await process_emojis(
             part,
             bot,
             state.FACES.bqbs,
             state.FACES.current_names(),
             state.FACES.current_metadata(),
-            strip_asterisk_styles=STRIP_MARKDOWN_ASTERISK_STYLES,
-            strip_underscore_styles=STRIP_MARKDOWN_UNDERSCORE_STYLES,
+            strip_asterisk_styles=cfg.strip_markdown_asterisk,
+            strip_underscore_styles=cfg.strip_markdown_underscore,
         )
         if not segments:
             continue
@@ -658,10 +673,10 @@ async def _send_split_text(
         ]
         if not outgoing:
             continue
-        # 首条消息保留引用；正文已有对发送者的显式 @ 时不再自动添加。
+        # 首条消息引用触发消息（qq.quote_trigger）；正文已有对发送者的显式 @ 时不再自动添加。
         # 同段表情先发、正文后发时也检查整段，避免两条消息各 @ 一次。
         first_prefix = None
-        if not sent_any and target.get("reply_message_id"):
+        if not sent_any and cfg.quote_trigger and target.get("reply_message_id"):
             prefix = MessageSegment.reply(target["reply_message_id"])
             sender_id = str(target.get("reply_sender_id") or "").strip()
             already_mentions_sender = any(
@@ -677,9 +692,10 @@ async def _send_split_text(
             first_prefix = prefix
         has_text = any(kind.startswith("text:") for kind, _msg in outgoing)
         for out_index, (kind, msg) in enumerate(outgoing):
-            segment_identity = f"{kind}:{index}:{_message_dedup_text(msg).strip()}"
+            segment_identity = f"{identity_prefix}{kind}:{index}:{_message_dedup_text(msg).strip()}"
             segment_context = send_context.child(segment_identity) if send_context else None
             is_primary = kind.startswith("text:") or not has_text
+            await pacer.wait_turn()
             try:
                 sent_message_id = await _send_qq_message(
                     bot,
@@ -724,11 +740,71 @@ async def _send_split_text(
                     source_attachments,
                 )
             sent_any = True
-            if len(outgoing) > 1:
-                await asyncio.sleep(0.3)
-        if index < len(parts) - 1:
-            await asyncio.sleep(0.5)
+            pacer.sent(len(_message_dedup_text(msg).strip()) if kind.startswith("text:") else 0)
     return sent_any
+
+
+async def _send_units_as_forward(
+    bot: Bot,
+    target: Dict[str, Any],
+    units: List[str],
+    *,
+    source_attachments: List[Dict[str, Any]] | None,
+    send_context: OutboundSendContext | None,
+    cfg: QQBehavior,
+) -> bool:
+    """整条回复一次合并转发：每个单元一个节点，at 降级为显示名文本。"""
+    nodes: list[dict[str, Any]] = []
+    for unit in units:
+        segments = await process_emojis(
+            unit,
+            bot,
+            state.FACES.bqbs,
+            state.FACES.current_names(),
+            state.FACES.current_metadata(),
+            strip_asterisk_styles=cfg.strip_markdown_asterisk,
+            strip_underscore_styles=cfg.strip_markdown_underscore,
+        )
+        message = _strip_at_to_text(_message_from_processed_segments(segments), target.get("group_id"))
+        content = [{"type": seg.type, "data": dict(seg.data)} for seg in message]
+        if content:
+            nodes.append(forward_node(bot, cfg.forward.nickname, content))
+    if not nodes:
+        return False
+    identity = "forward-reply:" + hashlib.sha256("\x1f".join(units).encode("utf-8")).hexdigest()
+    message_id = await send_forward(bot, target, nodes, send_context=send_context, identity=identity)
+    if message_id and source_attachments:
+        state.REPLY_CACHE.remember(
+            message_id,
+            str(target.get("conversation_key") or ""),
+            str(getattr(bot, "self_id", "") or ""),
+            source_attachments,
+        )
+    return True
+
+
+class _Pacer:
+    """一条回复内相邻两条 QQ 消息的节奏（reply_layout.gap_seconds），累计等待不超过 max_total_seconds。"""
+
+    def __init__(self, cfg: Pacing) -> None:
+        self.cfg = cfg
+        self.last_sent_at: float | None = None
+        self.prev_chars = 0
+        self.waited = 0.0
+
+    async def wait_turn(self) -> None:
+        if self.last_sent_at is None:
+            return
+        elapsed = time.monotonic() - self.last_sent_at
+        gap = reply_layout.gap_seconds(self.prev_chars, self.cfg, elapsed=elapsed)
+        gap = min(gap, max(0.0, self.cfg.max_total_seconds - self.waited))
+        if gap > 0:
+            self.waited += gap
+            await asyncio.sleep(gap)
+
+    def sent(self, visible_chars: int) -> None:
+        self.last_sent_at = time.monotonic()
+        self.prev_chars = visible_chars
 
 
 def _ordered_text_and_image_segments(
@@ -1187,57 +1263,26 @@ def _target_forward_kind(target: Dict[str, Any]) -> tuple[str, int] | None:
     return None
 
 
-async def _try_send_images_as_forward(
+async def send_forward(
     bot: Bot,
     target: Dict[str, Any],
-    image_attachments: List[Any],
+    nodes: list[dict[str, Any]],
     *,
-    send_context: OutboundSendContext | None = None,
-) -> bool:
-    """尝试把多张图片用合并转发（forward node）一次性发送。
+    send_context: OutboundSendContext | None,
+    identity: str,
+) -> str:
+    """合并转发的唯一发送口：幂等占位 + 心跳 + protected_claim_send，返回 message_id。
 
-    Why: NapCat/NTQQ 逐张 send_group_msg 发大图时，每张都要 base64 上传并
-    等 NTQQ ack，单张常超 baseTimeout(10s) 而报 retcode=1200，多图连发还会
-    把 WS 心跳拖断（已在日志中观察到 keepalive ping timeout）。
-    How: send_group_forward_msg / send_private_forward_msg 只需一次 API 调用，
-    把每张图包成一个 node 一次提交。Purpose: 大幅减少往返与逐张超时，
-    且失败时返回 False 回退到逐张直发。
-
-    返回 True 表示已通过合并转发发出；False 表示需回退到逐张直发。
+    同一 send_context + identity 重投递时不再发送（返回 ``idempotent:<key>``）。
+    失败按 classify_send_exception 分类后抛出，由调用方决定是否回退。
     """
     kind = _target_forward_kind(target)
     if kind is None:
-        return False
+        raise OneBotSendContractError("forward target must be group or private")
     forward_type, forward_id = kind
-    self_id = getattr(bot, "self_id", "") or "10000"
-    nodes: list[dict[str, Any]] = []
-    for attachment in image_attachments:
-        path = _resolve_attachment_path(attachment)
-        if path is None or not path.exists():
-            continue
-        node = {
-            "type": "node",
-            "data": {
-                "user_id": str(self_id),
-                "nickname": profiles.sanitize_name(IMAGE_FORWARD_MERGE_NICKNAME, max_len=32),
-                "content": [
-                    {"type": "image", "data": {"file": f"file://{str(path.resolve())}"}},
-                ],
-            },
-        }
-        nodes.append(node)
-    if len(nodes) < 2:
-        return False
-    batch_identity = "forward:" + hashlib.sha256(
-        "|".join(
-            image_content_identity((_resolve_attachment_path(att) or Path()).read_bytes())
-            for att in image_attachments
-            if _resolve_attachment_path(att) is not None
-        ).encode("utf-8")
-    ).hexdigest()
-    context = send_context.child(batch_identity) if send_context else OutboundSendContext()
+    context = send_context.child(identity) if send_context else OutboundSendContext()
     key = make_idempotency_key(
-        target, batch_identity, event_id=context.idempotency_key or context.event_id,
+        target, identity, event_id=context.idempotency_key or context.event_id,
     )
     claim = await state._outbound_idempotency.begin(key)
     if not claim.acquired and claim.state == "pending":
@@ -1247,12 +1292,12 @@ async def _try_send_images_as_forward(
         else:
             claim = IdempotencyClaim(key, False, resolved)
     if not claim.acquired:
-        return True
+        return f"idempotent:{key}"
     heartbeat = asyncio.create_task(_heartbeat_idempotency_claim(claim))
     try:
         call_timeout = min(240.0, max(60.0, len(nodes) * 45.0))
 
-        async def send_forward() -> Any:
+        async def call() -> Any:
             if forward_type == "group":
                 return await bot.call_api(
                     "send_group_forward_msg", group_id=forward_id, messages=nodes, _timeout=call_timeout,
@@ -1264,18 +1309,19 @@ async def _try_send_images_as_forward(
         result = await protected_claim_send(
             state._outbound_idempotency,
             claim,
-            send_forward,
+            call,
             sent_ttl=_sent_ttl_for_context(context),
             message_id_getter=_extract_sent_message_id,
         )
+        message_id = _extract_sent_message_id(result)
         logger.info(
             "onebot_forward_sent",
             extra=_send_audit_fields(
-                context, platform_message_id=_extract_sent_message_id(result),
+                context, platform_message_id=message_id,
                 attempt=context.attempt, idempotency_key=key,
             ),
         )
-        return True
+        return message_id or f"forwarded:{key}"
     except Exception as exc:
         classified = classify_send_exception(exc)
         logger.warning(
@@ -1292,21 +1338,67 @@ async def _try_send_images_as_forward(
             await heartbeat
 
 
+def forward_node(bot: Bot, nickname: str, content: list[dict[str, Any]]) -> dict[str, Any]:
+    """以 Bot 自己的身份构造一个转发节点。"""
+    return {
+        "type": "node",
+        "data": {
+            "user_id": str(getattr(bot, "self_id", "") or "10000"),
+            "nickname": profiles.sanitize_name(nickname or "Clonoth", max_len=32),
+            "content": content,
+        },
+    }
+
+
+async def _try_send_images_as_forward(
+    bot: Bot,
+    target: Dict[str, Any],
+    image_attachments: List[Any],
+    *,
+    send_context: OutboundSendContext | None = None,
+    nickname: str,
+) -> bool:
+    """多图包成转发节点经 send_forward 一次发出。
+
+    Why: NapCat/NTQQ 逐张 send_group_msg 发大图时单张常超时（retcode=1200），
+    多图连发还会拖断 WS 心跳。返回 False 表示不足两张可用图片，由调用方逐张发。
+    """
+    if _target_forward_kind(target) is None:
+        return False
+    paths = [
+        path for att in image_attachments
+        if (path := _resolve_attachment_path(att)) is not None and path.exists()
+    ]
+    if len(paths) < 2:
+        return False
+    nodes = [
+        forward_node(bot, nickname, [{"type": "image", "data": {"file": f"file://{path.resolve()}"}}])
+        for path in paths
+    ]
+    identity = "forward:" + hashlib.sha256(
+        "|".join(image_content_identity(path.read_bytes()) for path in paths).encode("utf-8")
+    ).hexdigest()
+    await send_forward(bot, target, nodes, send_context=send_context, identity=identity)
+    return True
+
+
 async def _send_attachments(
     bot: Bot,
     target: Dict[str, Any],
     attachments: List[Any],
     *,
     send_context: OutboundSendContext | None = None,
+    cfg: QQBehavior,
 ) -> None:
     """发送 Clonoth 返回的附件列表。
 
     每发出一个附件，就把返回的 message_id -> 本地附件路径 登记下来，
     让用户引用这条（如绘图产物）时能把原图作为附件送回给 AI。
     """
-    # [2026-07-17] 多图合并转发优化：当图片张数 ≥ 阈值时，优先用
+    # [2026-07-17] 多图合并转发优化：当图片张数 ≥ qq.forward.image_threshold 时，优先用
     # send_group_forward_msg 一次性发送，避免逐张 sendMsg 超时与 WS 拖断。
-    if ENABLE_IMAGE_FORWARD_MERGE:
+    threshold = cfg.forward.image_threshold
+    if threshold >= 2:
         image_atts = [
             att for att in attachments
             if (p := _resolve_attachment_path(att)) is not None
@@ -1317,9 +1409,9 @@ async def _send_attachments(
             if (p := _resolve_attachment_path(att)) is None
             or not p.exists() or p.suffix.lower() not in inbound_attachments.IMAGE_SUFFIXES
         ]
-        if len(image_atts) >= IMAGE_FORWARD_MERGE_THRESHOLD:
+        if len(image_atts) >= threshold:
             merged = await _try_send_images_as_forward(
-                bot, target, image_atts, send_context=send_context,
+                bot, target, image_atts, send_context=send_context, nickname=cfg.forward.nickname,
             )
             if merged:
                 # 合并转发不返回逐张 message_id，无法逐张登记 message_id->path；
@@ -1514,7 +1606,7 @@ def _attachment_send_lock_for(target: Dict[str, Any]) -> asyncio.Lock:
 def _ensure_bucket_target(target: Dict[str, Any]) -> Dict[str, Any]:
     """补齐 target 的 group_id/user_id，使最近附件登记 bucket 稳定可查。
 
-    [2026-07-19] 工具（如生图插件）经 emit_intermediate 后台
+    [2026-07-19] 生图（gpt_image_2 / gemini_image）经 emit_intermediate 后台
     推图时，走 send_to_channel fallback，其 target 可能只有 conversation_key
     而缺 group_id/user_id。若不补齐，_sent_attachment_bucket_key 会退化成
     conv:<key> 桶，而 qq_forward op=recent 用 group:<群号>/private:<qq> 桶查询，
@@ -1540,22 +1632,20 @@ async def _send_attachments_confirmed(
     attachments: List[Any],
     *,
     send_context: OutboundSendContext | None = None,
+    cfg: QQBehavior,
 ) -> None:
     """串行发送附件，并仅在全部平台确认后登记最近附件索引。"""
     lock = _attachment_send_lock_for(target)
     try:
         async with lock:
             await _send_attachments(
-                bot, target, attachments, send_context=send_context
+                bot, target, attachments, send_context=send_context, cfg=cfg,
             )
             # Register/finish only after every platform-visible send is confirmed.
             _record_sent_attachments(_ensure_bucket_target(dict(target)), attachments)
     except Exception:
         logger.warning("onebot_attachment_batch_failed", exc_info=True)
         raise
-    conv_key = target.get("conversation_key")
-    if conv_key:
-        _mark_qq_reply_finished(str(conv_key))
 
 
 async def _send_text_and_attachments(
@@ -1570,8 +1660,14 @@ async def _send_text_and_attachments(
     conversation_key: str = "",
 ) -> None:
     """统一发送最终文本/TTS 语音/附件，并持久绑定回复所依据的来源图片。"""
+    cfg = behavior.current()
     conv_key = target.get("conversation_key")
-    text, voice_segments = voice.voice_plan(text or "", target, input_modality)
+    # 任务失败：群里只发一句简短提示（原始报错只留在网页与日志），且不写入群历史，
+    # 避免报错文字作为 Bot 发言进入后续上下文。
+    failed = send_context is not None and send_context.action_type == "fail"
+    if failed:
+        text = cfg.notices.task_failed
+    text, voice_segments = voice.voice_plan(text or "", target, input_modality, cfg.voice_reply)
     # 2026-05-01 修改原因：私聊没有群历史缓存，不应写入 _group_history；群聊
     # 仍保留原来的 Bot 回复入库逻辑，维持后续 @Bot 请求的上下文连续性。
     if text:
@@ -1581,10 +1677,11 @@ async def _send_text_and_attachments(
             text,
             source_attachments=source_attachments,
             send_context=send_context,
-        ) and target.get("type") == "group":
+            cfg=cfg,
+        ) and target.get("type") == "group" and not failed:
             group_id = target.get("group_id")
             if group_id is not None:
-                history._record_bot_reply(int(group_id), text)
+                history._record_bot_reply(int(group_id), text, cfg)
     if voice_segments:
         await voice.send_voice_segments(bot, target, conversation_key or str(conv_key or ""), voice_segments)
     if attachments:
@@ -1592,72 +1689,8 @@ async def _send_text_and_attachments(
         # not merely scheduling a background task.  Failures propagate to the SDK
         # so its outbox cannot acknowledge/consume the trigger prematurely.
         await _send_attachments_confirmed(
-            bot, target, attachments, send_context=send_context
+            bot, target, attachments, send_context=send_context, cfg=cfg,
         )
-        return
-    if conv_key:
-        _mark_qq_reply_finished(str(conv_key))
-
-
-async def _set_message_react(bot: Bot, event: Any, emoji_id: str, enabled: bool) -> bool:
-    """设置或移除触发消息上的 QQ React，失败时静默返回 False。"""
-    # 2026-05-03 修改原因：React 阶段切换需要多处复用 OneBot 扩展 API。
-    # 做法是把单次 set_msg_emoji_like 调用包进独立函数，并强制 emoji_id 为 str；
-    # 目的在于满足每次 API 调用都单独容错，避免 React 失败影响消息回复。
-    if not ENABLE_REACTIONS or not bot or not event or not hasattr(event, "message_id"):
-        return False
-    try:
-        await bot.call_api(
-            "set_msg_emoji_like",
-            message_id=int(event.message_id),
-            emoji_id=str(emoji_id),
-            set=enabled,
-        )
-        return True
-    except Exception:
-        return False
-
-
-async def _switch_react_stage(
-    bot: Bot,
-    event: Any,
-    platform_data: Dict[str, Any],
-    stage: str,
-) -> None:
-    """按单调阶段切换触发消息 React，防止流式事件造成重复抖动。"""
-    # 2026-05-03 修改原因：stream_delta 会持续到达，tool 进度也可能被 sweep 多次看到。
-    # 做法是在 trigger.platform_data 中记录当前阶段和 emoji_id，并只允许阶段前进；
-    # 目的在于首个推理片段和首次工具调用各切换一次，不对每条事件重复调 API。
-    next_order = state._REACT_STAGE_ORDER.get(stage, 0)
-    current_stage = str(platform_data.get("_react_stage") or "")
-    current_order = state._REACT_STAGE_ORDER.get(current_stage, 0)
-    if not next_order or current_order >= next_order:
-        return
-
-    next_emoji = state._REACT_STAGE_EMOJIS[stage]
-    current_emoji = str(platform_data.get("_react_stage_emoji") or state._REACT_STAGE_EMOJIS.get(current_stage, ""))
-    if current_emoji and current_emoji != next_emoji:
-        await _set_message_react(bot, event, current_emoji, False)
-    elif not current_emoji:
-        # 2026-05-03 修改原因：旧 trigger 或私聊路径可能没有阶段元数据。
-        # 做法是在缺少当前 emoji 时清理所有已知阶段 emoji；目的在于补齐状态链时
-        # 不让 76、281、178 或 97 残留在同一条触发消息上。
-        for emoji_id in state._REACT_CLEANUP_EMOJIS:
-            if emoji_id != next_emoji:
-                await _set_message_react(bot, event, emoji_id, False)
-
-    if await _set_message_react(bot, event, next_emoji, True):
-        platform_data["_react_stage"] = stage
-        platform_data["_react_stage_emoji"] = next_emoji
-
-
-async def _clear_message_reacts(bot: Bot, event: Any) -> None:
-    """移除任务生命周期使用过的全部 QQ React。"""
-    # 2026-05-03 修改原因：最终回复代表任务结束，触发消息不应继续显示中间状态。
-    # 做法是按统一清理列表逐个移除 76、281、178、97、326；目的在于包含本轮
-    # 新增的推理和工具阶段，并让任一移除失败都不影响最终回复发送。
-    for emoji_id in state._REACT_CLEANUP_EMOJIS:
-        await _set_message_react(bot, event, emoji_id, False)
 
 
 def _progress_mentions_search(record: str) -> bool:
@@ -1696,6 +1729,7 @@ async def _maybe_send_search_progress_notice(
     bot: Bot,
     target: Dict[str, Any],
     platform_data: Dict[str, Any],
+    notices: Notices,
 ) -> None:
     """在 QQ 侧为长搜索任务发送低频可见进度提示（调用方保证搜索确实在进行中）。"""
     now = time.time()
@@ -1711,7 +1745,7 @@ async def _maybe_send_search_progress_notice(
         platform_data["_qq_search_notice_last_at"] = now
         try:
             await _send_qq_message(
-                bot, target, state._SEARCH_PROGRESS_FIRST_NOTICE,
+                bot, target, notices.search_first,
                 send_context=context.child("first"),
             )
         except Exception:
@@ -1719,17 +1753,17 @@ async def _maybe_send_search_progress_notice(
         return
 
     last_at = float(platform_data.get("_qq_search_notice_last_at") or 0.0)
-    if now - last_at < state._SEARCH_PROGRESS_STILL_RUNNING_INTERVAL_SEC:
+    if now - last_at < notices.search_interval_seconds:
         return
     # [2026-09-17] still-running 提示设上限，达到后不再发（也不再刷新时间）。
     still_count = int(platform_data.get("_qq_search_notice_still_count") or 0)
-    if still_count >= max(0, state._SEARCH_PROGRESS_STILL_RUNNING_MAX_COUNT):
+    if still_count >= notices.search_max:
         return
     platform_data["_qq_search_notice_last_at"] = now
     platform_data["_qq_search_notice_still_count"] = still_count + 1
     try:
         await _send_qq_message(
-            bot, target, state._SEARCH_PROGRESS_STILL_RUNNING_NOTICE,
+            bot, target, notices.search_still,
             send_context=context.child(f"still:{still_count + 1}"),
         )
     except Exception:

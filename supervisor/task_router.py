@@ -253,7 +253,7 @@ class TaskRouterMixin:
                         continue
                     try:
                         rec = json.loads(line)
-                        # Rewrite session_id so snip_history and summary write-back
+                        # Rewrite session_id so turn summary write-back
                         # can find the record under the parent session.
                         rec["session_id"] = parent_session_id
                         pf.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -331,9 +331,9 @@ class TaskRouterMixin:
                 return parent_session_id
             # [2026-05-19] Merge branch transcript records into parent transcript.
             # Why: engine writes TaskRecord to branch_xxx.jsonl (keyed by task.session_id),
-            # but turn_summary and snip_history look up records in the parent transcript.
+            # but turn_summary looks up records in the parent transcript.
             # How: append all branch transcript lines to parent transcript file.
-            # Purpose: ensure turn summary write-back and snip_history can find the records.
+            # Purpose: ensure turn summary write-back can find the records.
             self._merge_branch_transcript_locked(parent_session_id, branch_session_id)
         # [Fork/Merge 2026-05-12] finalize 标记写入 task.input。
         # 原因：完成、取消、僵尸回收等路径都可能尝试收束同一个入口分支。
@@ -1060,6 +1060,8 @@ class TaskRouterMixin:
 
     def _route_fail_locked(self, task: Task, action: dict[str, Any]) -> None:
         error = str(action.get("error") or "unknown error").strip()
+        if task.input.get("_output_committed"):
+            return
         # [2026-08-26] 失败落盘：错误同步写入 conversation JSONL（message_type=error）。
         # 此前错误只进 event log（outbound_message），刷新后历史加载时失败轮凭空
         # 消失，schedule 会话更是完全无人可见。写入与 outbound 同一路由 session，
@@ -1196,7 +1198,27 @@ class TaskRouterMixin:
         action_type: str = "",
         delivery_task: Task | None = None,
     ) -> None:
-        """尝试恢复 caller 节点。如果没有 caller，把 fallback_result 输出给用户。"""
+        """尝试恢复 caller 节点。如果没有 caller，把 fallback_result 输出给用户。
+
+        本次完成的输出一旦交付（恢复 caller / 回调 / outbound）即记 _output_committed，
+        路由抛异常后同一 worker 重交时不再重复输出（见 complete_task）。
+        """
+        if task.input.get("_output_committed"):
+            return
+        self._deliver_caller_or_output_locked(
+            task, resume_data, fallback_result, action_type=action_type, delivery_task=delivery_task,
+        )
+        task.input["_output_committed"] = True
+
+    def _deliver_caller_or_output_locked(
+        self,
+        task: Task,
+        resume_data: dict[str, Any],
+        fallback_result: dict[str, Any],
+        *,
+        action_type: str = "",
+        delivery_task: Task | None = None,
+    ) -> None:
         # 优先尝试直接唤醒 suspended 的 caller
         caller_id = (task.caller_task_id or "").strip()
         if caller_id:
@@ -1800,10 +1822,7 @@ class TaskRouterMixin:
             keep_recent = int(task.input.get("_compact_keep_recent", 6))
         except (TypeError, ValueError):
             keep_recent = 6
-        try:
-            threshold_tokens = int(task.input.get("_compact_threshold_tokens", 0) or 256000)
-        except (TypeError, ValueError):
-            threshold_tokens = 256000
+        threshold_tokens = self._compact_threshold(task.input)
 
         try:
             act = str((task.result or {}).get("action") or "").strip()
@@ -1945,7 +1964,7 @@ class TaskRouterMixin:
                 # Emergency truncation: even without a valid summary, force-remove
                 # old segments to break the compact loop.
                 _keep = int(caller.input.get("_compact_keep_recent", 6))
-                _threshold = int(caller.input.get("_compact_threshold_tokens", 0) or 256000)
+                _threshold = self._compact_threshold(caller.input)
                 _emergency_summary = (
                     "[Context compaction summary generation failed; older messages were trimmed to restore service]"
                 )
@@ -1974,7 +1993,7 @@ class TaskRouterMixin:
                 cr = self._apply_compact_via_conv_store_locked(
                     target_sid_for_conv, summary,
                     keep_recent=int(caller.input.get("_compact_keep_recent", 6)),
-                    threshold_tokens=int(caller.input.get("_compact_threshold_tokens", 0) or 256000),
+                    threshold_tokens=self._compact_threshold(caller.input),
                 )
                 if cr["after"] < cr["before"]:
                     self._resume_compact_parent_locked(
@@ -1997,7 +2016,7 @@ class TaskRouterMixin:
                     keep_recent = int(caller.input.get("_compact_keep_recent", 6))
                     compressed = apply_compact_summary(
                         old_messages, summary, keep_recent=keep_recent,
-                        threshold_tokens=int(caller.input.get("_compact_threshold_tokens", 0) or 256000),
+                        threshold_tokens=self._compact_threshold(caller.input),
                     )
                     if len(compressed) < len(old_messages):
                         snapshot["messages"] = compressed
@@ -2014,6 +2033,12 @@ class TaskRouterMixin:
 
         # 失败路径：记录错误、发通知、恢复父 task
         _fail_sid = target_sid_for_conv or caller.session_id
+        if act == "cancelled":
+            # Engine shut down mid-compaction: not a compactor failure, so no
+            # breaker count and no notice; the next turn's check retries.
+            log.info("compact cancelled for session %s; resuming caller", _fail_sid)
+            self._resume_compact_parent_locked(caller, parent_ctx_ref, success=False)
+            return
         _fail_act = act or "unknown"
         log.warning(
             "compact failed for session %s: compactor returned action=%s",
@@ -2036,9 +2061,19 @@ class TaskRouterMixin:
             caller, parent_ctx_ref, success=False,
         )
 
+    def _compact_threshold(self, task_input: dict[str, Any]) -> int:
+        """Threshold carried by the compactor dispatch, else the configured one."""
+        from engine.context_window.meter import context_policy
+
+        try:
+            carried = int(task_input.get("_compact_threshold_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            carried = 0
+        return carried or context_policy(load_runtime_config(self.workspace_root)).compact_threshold
+
     def _apply_compact_via_conv_store_locked(
         self, target_session_id: str, summary: str, *, keep_recent: int,
-        threshold_tokens: int = 256000,
+        threshold_tokens: int,
     ) -> dict[str, int]:
         """Step 2（2026-04-16）：在 ConversationStore 层面执行压缩。
 
@@ -2055,11 +2090,11 @@ class TaskRouterMixin:
         from datetime import datetime, timezone
         from engine.conversation_store import ConversationStore, Message, MessageType
         from engine.compact import (
-            estimate_message_tokens,
             invalidate_stale_usage,
             is_snipped_message,
             split_task_segments,
         )
+        from engine.context_window.meter import estimate
 
         store = ConversationStore(self.workspace_root / "data" / "conversations")
         msgs = store.load(target_session_id)
@@ -2086,7 +2121,7 @@ class TaskRouterMixin:
             to_remove.extend(seg)
 
         # P6.5 Metadata Preservation: 收集被压缩掉的消息所属的 source_task_id，
-        # 存入 summary 消息的 meta 中。L2 snip_history 据此判断哪些 task 已被
+        # 存入 summary 消息的 meta 中。据此判断哪些 task 已被
         # LLM 压缩过，避免因 ID 丢失而反复 fall through 到 LLM compact。
         # [2026-04-26] 累积继承：旧 compact_summary 被再次压缩时，
         # 继承其 meta.compressed_task_ids，防止历史 ID 丢失。
@@ -2125,10 +2160,9 @@ class TaskRouterMixin:
         # --- Progressive keep_recent reduction ---
         # If the compressed result still exceeds the token threshold,
         # drop older kept segments one at a time until we fit or reach 0.
-        # Estimate tokens as total chars / 3 (mixed CJK/English).
         _threshold = threshold_tokens
         try:
-            _total_tokens = sum(estimate_message_tokens(m) for m in new_messages)
+            _total_tokens = estimate(new_messages)
             while keep_recent > 1 and _threshold > 0 and _total_tokens > _threshold:
                 keep_recent -= 1
                 kept_segments = segments[-keep_recent:] if keep_recent > 0 else []
@@ -2137,7 +2171,7 @@ class TaskRouterMixin:
                     to_keep.extend(seg)
                 invalidate_stale_usage(to_keep)
                 new_messages = [summary_msg] + to_keep
-                _total_tokens = sum(estimate_message_tokens(m) for m in new_messages)
+                _total_tokens = estimate(new_messages)
                 log.info(
                     "conv_store compact: still over threshold, reduced keep_recent to %d",
                     keep_recent,
@@ -2156,11 +2190,16 @@ class TaskRouterMixin:
             # [2026-05-17] Why: callers treat after==before as an unsuccessful
             # compact, so persisting a same-length replacement can mutate durable
             # history while the engine still believes compact failed. How: return
-            # counts without replace_all unless the new message list is shorter.
+            # counts without writing unless the new message list is shorter.
             # Purpose: avoid no-op rewrites and prevent compact retry loops.
             return result
 
-        store.replace_all(target_session_id, new_messages)
+        # Rewrite by id in one atomic replace: rows the engine appended after the
+        # load above are not in removed_ids and survive.
+        removed_ids = {m.id for m in msgs} - {m.id for m in to_keep}
+        if not store.compact_rows(target_session_id, removed_ids, [summary_msg]):
+            log.warning("conv_store compact: write-back gave up for %s (file kept changing)", target_session_id)
+            return {**result, "after": before}
         # Clear stale _session_context_usage entries for target_session_id and its branches
         for usage_key in list(self._session_context_usage):
             usage_session_id, _ = usage_key
@@ -2272,16 +2311,20 @@ class TaskRouterMixin:
             if base_last_id:
                 idx = next((i for i, message in enumerate(branch_msgs) if message.id == base_last_id), None)
             if idx is not None:
-                branch_tail = branch_msgs[idx + 1:]
+                prefix_len = idx + 1
             elif len(branch_msgs) >= base_count:
-                branch_tail = branch_msgs[base_count:]
+                prefix_len = base_count
             else:
                 log.warning(
                     "compact branch sync skipped for %s: anchor %s missing and base_count=%d exceeds len=%d",
                     branch, base_last_id, base_count, len(branch_msgs),
                 )
                 return
-            store.replace_all(branch, list(new_messages) + branch_tail)
+            branch_tail = branch_msgs[prefix_len:]
+            removed_ids = {m.id for m in branch_msgs[:prefix_len]}
+            if not store.compact_rows(branch, removed_ids, list(new_messages)):
+                log.warning("compact branch sync skipped for %s: no rows rewritten", branch)
+                return
             for task in tasks:
                 task.input["base_count"] = len(new_messages)
                 task.input["base_last_id"] = new_messages[-1].id
@@ -2316,7 +2359,10 @@ class TaskRouterMixin:
             if before <= keep_recent + 1:
                 return
             child_keep = child_msgs[-keep_recent:] if keep_recent > 0 else []
-            store.replace_all(child, [self._clone_compact_summary_message(summary_msg)] + child_keep)
+            removed_ids = {m.id for m in child_msgs[:before - len(child_keep)]}
+            if not store.compact_rows(child, removed_ids, [self._clone_compact_summary_message(summary_msg)]):
+                log.warning("compact child sync skipped for %s: no rows rewritten", child)
+                return
             log.info(
                 "compact child sync: %s %d → %d",
                 child,
@@ -2363,7 +2409,7 @@ class TaskRouterMixin:
 
         write_task_record 是 append 模式（追加到 JSONL），所以回写 summary 时
         会追加一条新记录。同一 task_id 出现多次时，后者覆盖前者——
-        snip_history 遍历全部 records 取最后一条有 summary 的。
+        读取方遍历全部 records 取最后一条有 summary 的。
         """
         act = str((task.result or {}).get("action") or "").strip()
         _ts_route_sid = str(task.input.get("_target_session_id") or task.session_id or "").strip()

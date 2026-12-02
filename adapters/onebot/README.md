@@ -37,7 +37,6 @@ pip install nonebot2 nonebot-adapter-onebot httpx
 | `CLONOTH_ALLOWED_GROUPS` | 否 | 空 | 允许接入的 QQ 群号，逗号分隔。为空时不接入任何群 |
 | `CLONOTH_ALLOWED_PRIVATE_USERS` | 否 | 空 | 允许私聊的 QQ 号，逗号分隔；为空或包含“好友”/`friend` 时允许好友私聊 |
 | `CLONOTH_ADMIN_QQ_USERS` | 否 | 空 | 管理员 QQ 号（可审批、可用管理命令），逗号分隔 |
-| `CLONOTH_QQ_SUPERUSERS` | 否 | 空 | 旧变量，仅在未设置 `CLONOTH_ADMIN_QQ_USERS` 时作为管理员列表使用 |
 | `CLONOTH_QQ_OWNER_ID` | 否 | 空 | 项目所有者 QQ 号 |
 | `CLONOTH_QQ_OWNER_NAME` | 否 | 空 | 项目所有者显示名称 |
 
@@ -75,12 +74,6 @@ CLONOTH_ADMIN_QQ_USERS=<OWNER_QQ>
 CLONOTH_QQ_OWNER_ID=<OWNER_QQ>
 CLONOTH_QQ_OWNER_NAME=<OWNER_NAME>
 ```
-`qq.orchestrator` 通过 `{{include:_persona.md}}` 引用机器人人设。首次部署时从模板复制一份（该文件已被 .gitignore 忽略），否则提示词中会原样保留 include 标记：
-
-```bash
-cp config/nodes/_persona.example.md config/nodes/_persona.md
-```
-
 
 ### 4. 确保 Supervisor 已启动
 
@@ -149,9 +142,20 @@ adapters/onebot/INTEGRATED.md
 
 ### 消息处理
 
-- 群聊中 @Bot 触发回复，同时携带最近群聊历史作为上下文。
-- 私聊消息直接触发回复，无需 @。
+- 群聊中 @Bot 触发回复（可改为前缀或全部消息），同时携带最近群聊历史作为上下文。
+- 私聊消息直接触发回复，无需 @；`qq.debounce.private_seconds` 大于 0 时，首条消息先等这个窗口，窗口内连发的消息合并成一次提交。
+- 私聊上一条还没回复时，新消息不另起任务，而是并入正在运行的任务（Preempt）：模型带着全部消息继续，只回复一次；已经生成但还没发出的回复作废重答。回复发完之后再来的消息是新一轮。群聊同一成员是否并入由 `qq.preempt` 决定。
 - 支持引用消息解析。
+
+### QQ 交互行为配置
+
+触发方式、私聊防抖、回复分段与节奏、长回复合并转发、表情回执、语音回复开关与提示文案都在
+`data/config.yaml` 的 `qq:` 段，字段与取值范围见根目录 `clonoth_qq_behavior.py`。在网页“设置 → QQ”
+修改（`GET/PUT /v1/config/qq-behavior`，严格校验并记入配置审计），下一条消息生效，无需重启。
+旧的 `ONEBOT_*` 行为环境变量（含 QQ 排队）已删除；启动时若仍在环境中会打一条告警。
+
+- 分段：模型的 `[SPLIT]` 始终生效；超过 `chunk_chars` 的单元按空行、换行、句末切块，不截断。
+- 合并转发：可见字数超过 `forward.char_threshold` 或分段条数超过 `forward.segment_threshold` 时整条回复以一条合并转发发出；转发被 QQ 明确拒绝时回退为分段发送。
 
 ### 附件处理
 
@@ -171,15 +175,20 @@ QQ 语音输入会自动调用 Supervisor 的 `/v1/audio/transcribe` 转写为�
 
 ### 任务状态反馈
 
-Bot 处理消息时，通过 QQ 表情 Reaction 反馈当前阶段：
+群聊中，Bot 在触发消息上贴三态表情（`qq.receipt`，私聊不贴）：
 
-| 阶段 | 表情 ID | 含义 |
+| 状态 | 默认表情 ID | 含义 |
 |---|---|---|
-| received | 76 | 已收到消息 |
-| submitted | 281 | 已提交到引擎 |
-| thinking | 178 | 模型思考中 |
-| tool | 97 | 工具调用中 |
-| writing | 326 | 生成回复中 |
+| 处理中 | 281 | 已提交到引擎 |
+| 完成 | 空 | 撤销“处理中”，不另贴 |
+| 失败 | 空 | 撤销“处理中”，并发一句文字提示（`qq.notices.task_failed`） |
+
+状态只前进不回退，撤销只撤自己贴的表情。`qq.receipt.reactions: false` 关闭全部表情（含模型的 `[REACT:]`）。
+
+WebUI 「设置 → QQ」的三个表情字段带选择器（搜索、点选，也可手填 id）。内置表 `adapters/web/frontend/src/components/settings/pages/qqFaces.json`
+取自 [koishijs/QFace](https://github.com/koishijs/QFace)（MIT）的 `_index.json`：未隐藏的系统表情（id 即
+`set_msg_emoji_like` 的 `emoji_id`）与单码点 Unicode emoji（id 为十进制码点），约 320 项、6 KB。图片不打包，
+系统表情从 `koishi.js.org/QFace` 加载，失败时只显示名称；emoji 直接显示字符。并非每个系统表情都能用作回应，贴不上时换一个。
 
 ## Docker 注意事项
 

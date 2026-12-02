@@ -4,34 +4,30 @@ from __future__ import annotations
 import logging
 from .attachment_policy import is_outbound_or_self_event
 from .attachment_policy import source_attachments_from_merged
-from .config import AUTO_LIKE_TIMES
-from .config import ENABLE_AUTO_LIKE
-from .config import ENABLE_PREEMPT
-from .config import ENABLE_QQ_QUEUE
-from .config import ENABLE_REACTIONS
 from .config import ENTRY_NODE_ID
-from .config import GROUP_TRIGGER
 from .config import ONEBOT_STATE_FILE
-from .config import QQ_QUEUE_INTERVAL
-from .config import QQ_QUEUE_REPLY_TIMEOUT
-from .config import QQ_QUEUE_WAIT_FOR_REPLY
-from .config import TRIGGER_PREFIXES
+from clonoth_fs import atomic_write_json
+from clonoth_qq_behavior import QQBehavior
 from clonoth_sdk import TriggerInfo
 from nonebot.adapters.onebot.v11 import Bot
 from nonebot.adapters.onebot.v11 import Event
 from nonebot.adapters.onebot.v11 import GroupMessageEvent
 from nonebot.adapters.onebot.v11 import PrivateMessageEvent
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from typing import Dict
 from typing import List
 from typing import Optional
 import asyncio
+import contextlib
 import datetime as dt
 import json
 import time
 
-from . import access, history, message_parse, state
+from . import access, behavior, history, message_parse, state
+from . import reactions, send, voice
+from .inbound_merge import InboundMerge
 
 logger = logging.getLogger("nonebot.plugin.clonoth_agent")
 
@@ -62,7 +58,7 @@ async def _agent_group_rule(bot: Bot, event: Event) -> bool:
     if not access.is_group_allowed(int(event.group_id)):
         return False
     text = message_parse.message_to_text(event.get_message(), state.at_name, getattr(bot, "self_id", None)).strip()
-    return _group_should_trigger(event, bot, text)
+    return _group_should_trigger(event, bot, text, behavior.current())
 
 
 async def _private_message_rule(bot: Bot, event: Event) -> bool:
@@ -110,7 +106,6 @@ async def _save_route_state() -> None:
     async with state._route_state_lock:
         path = Path(ONEBOT_STATE_FILE)
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
             data = {
                 "version": 1,
                 "real_conversation_keys": dict(state.ANON.real_conversation_keys),
@@ -120,9 +115,7 @@ async def _save_route_state() -> None:
                     if isinstance(target, dict)
                 },
             }
-            tmp = path.with_suffix(path.suffix + ".tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(path)
+            atomic_write_json(path, data, indent=2)
         except Exception:
             logger.warning("failed to save OneBot route state: %s", path, exc_info=True)
 
@@ -217,32 +210,32 @@ def _event_mentions_bot(event: GroupMessageEvent, bot: Bot) -> bool:
     return _raw_message_mentions_bot(getattr(event, "raw_message", ""), bot_ids)
 
 
-def _group_should_trigger(event: GroupMessageEvent, bot: Bot, text: str) -> bool:
-    mode = (GROUP_TRIGGER or "mention_only").lower()
-    if mode in {"all", "always"}:
+def _group_should_trigger(event: GroupMessageEvent, bot: Bot, text: str, cfg: QQBehavior) -> bool:
+    mode = cfg.group_trigger
+    if mode == "all":
         return True
     mentions_bot = _event_mentions_bot(event, bot)
-    if mode in {"prefix", "prefix_or_mention", "mention_or_prefix"}:
-        return mentions_bot or any((text or "").strip().startswith(prefix) for prefix in TRIGGER_PREFIXES)
+    if mode == "prefix":
+        return mentions_bot or any((text or "").strip().startswith(prefix) for prefix in cfg.trigger_prefixes)
     return mentions_bot
 
 
-def _strip_trigger_prefix(text: str) -> str:
+def _strip_trigger_prefix(text: str, prefixes: tuple[str, ...]) -> str:
     value = (text or "").strip()
-    for prefix in TRIGGER_PREFIXES:
+    for prefix in prefixes:
         if value.startswith(prefix):
             return value[len(prefix):].strip() or value
     return value
 
 
-async def _auto_like_user(bot: Bot, user_id: int) -> None:
-    if not ENABLE_AUTO_LIKE:
+async def _auto_like_user(bot: Bot, user_id: int, times: int) -> None:
+    if times <= 0:
         return
     today = dt.datetime.now(state._CST).strftime("%Y-%m-%d")
     if state._auto_like_today.get(user_id) == today:
         return
     try:
-        await bot.call_api("send_like", user_id=int(user_id), times=int(AUTO_LIKE_TIMES))
+        await bot.call_api("send_like", user_id=int(user_id), times=int(times))
         state._auto_like_today[user_id] = today
     except Exception:
         logger.debug("send_like failed for user=%s", user_id, exc_info=True)
@@ -279,30 +272,82 @@ async def _build_inbound_text(event: GroupMessageEvent, bot: Bot, user_text: str
     return "\n".join(parts)
 
 
-async def _build_private_inbound_text(event: PrivateMessageEvent, bot: Bot, user_text: str, conversation_key: str, attachments: List[Dict[str, Any]]) -> str:
-    """组装提交给 tangqiu_main 的私聊 inbound 文本，并匿名化 QQ 用户号。"""
+def _parse_direct_draw_command(user_text: str) -> Optional[str]:
+    """解析 QQ 侧 /生图 直达命令；返回清理后的绘图需求，None 表示不是命令。"""
+    text = (user_text or "").strip()
+    if not text:
+        return None
+    match = state._DRAW_DIRECT_RE.match(text)
+    if not match:
+        return None
+    prompt = (match.group(1) or "").strip()
+    if not prompt:
+        prompt = "请根据上下文生成一张合适的图片"
+    return prompt
+
+
+async def _build_draw_direct_inbound_text(event: Event, user_text: str, is_dm: bool) -> str:
+    """构造直达绘图节点的入站文本，避免普通入口 AI 再判断一次意图。"""
+    now = dt.datetime.now(state._CST).strftime("%Y-%m-%d %H:%M CST")
+    name = state.ANON.anonymize_text(state.PROFILES.sender_display_name(getattr(event, "sender", None), getattr(event, "user_id", "")))
+    user = state.ANON.anonymize_user_id(getattr(event, "user_id", ""))
+    target = "私聊" if is_dm else "群聊"
+    return "\n".join([
+        f"当前时间: {now}",
+        f"来源: QQ{target} / /生图 直达命令",
+        "【当前用户身份】",
+        *state.PROFILES.identity_lines(getattr(event, "user_id", ""), name, is_admin=access.is_admin_user(getattr(event, "user_id", ""))),
+        "",
+        "【绘图请求】",
+        f"{name}（{user}）: {user_text}",
+        "",
+        "请直接按绘图节点规则处理：如果用户要求画图/生图则生成图片；如果用户明确只要提示词/tag则只给提示词。",
+    ])
+
+
+async def _private_message_block(event: PrivateMessageEvent, bot: Bot, user_text: str, conversation_key: str, attachments: List[Dict[str, Any]]) -> str:
+    """一条私聊消息的正文块：引用上下文 + “name（user）: text”；引用里的附件追加到 attachments。"""
     fallback_text = await state.forward_expander(bot).to_text(event.get_message(), getattr(bot, "self_id", None))
     text = state.ANON.anonymize_text((user_text or fallback_text).strip() or "你好")
     name = state.ANON.anonymize_text(state.PROFILES.sender_display_name(event.sender, event.user_id))
     user = state.ANON.anonymize_user_id(event.user_id)
-    now = dt.datetime.now(state._CST).strftime("%Y-%m-%d %H:%M CST")
-    parts: List[str] = [f"当前时间: {now}"]
+    parts: List[str] = []
     reply_context, quoted_attachments = await history._build_reply_context(event, bot, conversation_key)
     if quoted_attachments:
         attachments.extend(quoted_attachments)
     if reply_context:
-        parts.extend(["", "【当前消息引用】", reply_context])
-    parts.extend([
+        parts.extend(["【当前消息引用】", reply_context, ""])
+    parts.append(f"{name}（{user}）: {text}")
+    return "\n".join(parts)
+
+
+def _private_inbound_envelope(event: PrivateMessageEvent, blocks: List[str]) -> str:
+    """私聊 inbound 包络：当前时间 + 身份块（一次）+ 按序列出各条消息块。单条与合并共用。"""
+    now = dt.datetime.now(state._CST).strftime("%Y-%m-%d %H:%M CST")
+    name = state.ANON.anonymize_text(state.PROFILES.sender_display_name(event.sender, event.user_id))
+    return "\n".join([
+        f"当前时间: {now}",
         "",
         "【当前用户身份】",
         *state.PROFILES.identity_lines(event.user_id, name, is_admin=access.is_admin_user(event.user_id)),
         "",
         "【当前用户指令】",
-        f"{name}（{user}）: {text}",
+        "\n\n".join(blocks),
         "",
         "请根据以上上下文，执行当前用户的指令并给出回复。",
     ])
-    return "\n".join(parts)
+
+
+def reply_pending(conversation_key: str) -> bool:
+    """该会话有已提交、最终回复还没发完的消息（trigger 在最终回复发送完成后才被消费）。"""
+    if state._session_state is None:
+        return False
+    return any(t.conversation_key == conversation_key for t in state._session_state.triggers.values())
+
+
+def private_wait_seconds(conversation_key: str, cfg: QQBehavior) -> float:
+    """防抖只是首条前的等待：上一条还没回复时新消息立即并入，不再等窗口。"""
+    return 0.0 if reply_pending(conversation_key) else cfg.debounce.private_seconds
 
 
 async def _try_preempt_running_task(
@@ -310,16 +355,17 @@ async def _try_preempt_running_task(
     bot: Bot,
     event: Event,
     conversation_key: str,
+    node_id: str,
     inbound_text: str,
     attachments: Optional[List[Dict[str, Any]]],
     is_dm: bool,
     platform_updates: Dict[str, Any],
 ) -> bool:
-    """尝试把 QQ 新消息注入当前会话正在运行的入口任务。"""
-    # 2026-05-03 修改原因：TangQiu 以前每次消息都 submit_inbound，会在同一
-    # 会话已有入口任务运行时并发启动新任务。这里移植 Discord 的 Preempt V2：
-    # 先查询当前 session 的入口任务，再用 preempt_task 注入新消息；目的
-    # 是让同一会话的新指令打断并接续旧任务，而不是重复开任务。
+    """把 QQ 新消息并入本会话还没回复的入口任务（Preempt）：任务带着新消息继续，只回复一次。
+
+    只并入同一入口节点、且本适配器仍持有其 trigger（最终回复尚未发完）的任务；回复已发出、
+    任务已结束或适配器重启后不认识的任务都不并入，新消息照常另起一轮。
+    """
     if state._client is None or state._session_state is None:
         return False
 
@@ -334,21 +380,16 @@ async def _try_preempt_running_task(
         return False
 
     for rt in running_tasks:
-        if not rt.task_id or not rt.is_user_entry:
+        if not rt.task_id or not rt.is_user_entry or rt.node_id != node_id:
             continue
 
         rt_src_seq = rt.source_inbound_seq or 0
         rt_trigger = state._session_state.get_trigger(rt_src_seq) if rt_src_seq else None
-        if not rt_trigger:
-            result = state._session_state.find_trigger_by_session(existing_sid)
-            rt_trigger = result[1] if result else None
+        if rt_trigger is None:
+            continue
 
         if not is_dm:
-            # 2026-05-03 修改原因：群聊里多个用户共享同一个 conversation_key。
-            # 这里必须用旧 trigger 保存的 event.user_id 校验来源；无法确认同一用户
-            # 时不执行 preempt，目的是避免一个群成员打断另一个群成员的任务。
-            if not rt_trigger:
-                continue
+            # 群聊里多个用户共享同一个 conversation_key：只并入同一成员的任务。
             rt_event = rt_trigger.platform_data.get("event")
             if getattr(rt_event, "user_id", None) != getattr(event, "user_id", None):
                 continue
@@ -371,18 +412,10 @@ async def _try_preempt_running_task(
         # 是让最终回复引用新的触发消息，并继续发到正确的 QQ 会话。
         fresh_platform = dict(platform_updates)
         fresh_platform["last_typing_time"] = time.time()
-        if rt_trigger:
-            rt_trigger.platform_data.update(fresh_platform)
-        elif rt_src_seq:
-            state._session_state.register_trigger(
-                TriggerInfo(
-                    inbound_seq=rt_src_seq,
-                    conversation_key=conversation_key,
-                    session_id=existing_sid,
-                    is_dm=is_dm,
-                    platform_data=fresh_platform,
-                )
-            )
+        fresh_platform[reactions.KEY] = None  # 回执跟随新的触发消息
+        rt_trigger.platform_data.update(fresh_platform)
+        fresh_platform = rt_trigger.platform_data
+        await reactions.mark(bot, event, fresh_platform, "processing", behavior.current().receipt)
 
         state._session_targets[existing_sid] = dict(fresh_platform)
         state._conversation_bots[conversation_key] = bot
@@ -410,17 +443,20 @@ async def _submit_or_preempt_inbound(
     attachments: List[Dict[str, Any]],
     is_dm: bool,
     platform_updates: Dict[str, Any],
+    cfg: QQBehavior,
     entry_node_id: str = "",
 ) -> bool:
     """提交或打断 QQ 入站消息；对外使用稳定哈希 conversation_key，对内保留真实路由。"""
     if state._client is None or state._session_state is None:
         return False
 
-    if ENABLE_PREEMPT:
+    # 私聊始终并入；群聊由 qq.preempt 决定（同一成员）。
+    if is_dm or cfg.preempt:
         preempt_ok = await _try_preempt_running_task(
             bot=bot,
             event=event,
             conversation_key=stable_conversation_key,
+            node_id=entry_node_id or ENTRY_NODE_ID,
             inbound_text=inbound_text,
             attachments=attachments or None,
             is_dm=is_dm,
@@ -433,6 +469,7 @@ async def _submit_or_preempt_inbound(
         channel=channel,
         conversation_key=stable_conversation_key,
         text=inbound_text,
+        display_text=state.ANON.anonymize_text((user_text or "").strip()),
         message_id=str(getattr(event, "message_id", "")),
         attachments=attachments or None,
         use_context=True,
@@ -466,12 +503,6 @@ async def _submit_or_preempt_inbound(
     )
 
     if result.inbound_seq:
-        react_meta: Dict[str, Any] = {}
-        if platform_updates.get("type") == "group" and ENABLE_REACTIONS:
-            react_meta = {
-                "_react_stage": "submitted",
-                "_react_stage_emoji": state._REACT_STAGE_EMOJIS["submitted"],
-            }
         trigger = TriggerInfo(
             inbound_seq=result.inbound_seq,
             conversation_key=stable_conversation_key,
@@ -480,87 +511,83 @@ async def _submit_or_preempt_inbound(
             platform_data={
                 **platform_updates,
                 "last_typing_time": time.time(),
-                **react_meta,
             },
         )
         state._session_state.register_trigger(trigger)
+        await reactions.mark(bot, event, trigger.platform_data, "processing", cfg.receipt)
     return True
 
 
-async def _enqueue_or_submit_inbound(item: state.QueuedInbound) -> bool:
-    if not ENABLE_QQ_QUEUE:
-        return await _submit_or_preempt_inbound(
-            bot=item.bot,
-            event=item.event,
-            channel=item.channel,
-            real_conversation_key=item.real_conversation_key,
-            stable_conversation_key=item.stable_conversation_key,
-            inbound_text=item.text,
-            user_text=item.user_text,
-            attachments=item.attachments,
-            is_dm=item.is_dm,
-            platform_updates=item.platform_updates,
-            entry_node_id=item.entry_node_id,
-        )
+async def submit_inbound_item(item: state.InboundItem) -> bool:
+    return await _submit_or_preempt_inbound(
+        bot=item.bot,
+        event=item.event,
+        channel=item.channel,
+        real_conversation_key=item.real_conversation_key,
+        stable_conversation_key=item.stable_conversation_key,
+        inbound_text=item.text,
+        user_text=item.user_text,
+        attachments=item.attachments,
+        is_dm=item.is_dm,
+        platform_updates=item.platform_updates,
+        cfg=item.behavior,
+        entry_node_id=item.entry_node_id,
+    )
 
-    async with state._qq_queue_condition:
-        existing = state._qq_queue_by_key.get(item.stable_conversation_key)
-        if existing is not None:
-            existing.text = f"{existing.text}\n\n【排队期间追加消息】\n{item.text}"
-            existing.attachments.extend(item.attachments)
-            existing.event = item.event
-            existing.platform_updates = dict(item.platform_updates)
-            # The merged task uses all accumulated attachments, so its eventual
-            # Bot text reply must bind all of those same source images rather than
-            # only the last queued message's list.
-            existing.platform_updates["_source_attachments"] = source_attachments_from_merged(
-                existing.attachments
-            )
-            existing.user_text = item.user_text
+
+def merge_private_items(items: List[state.InboundItem]) -> state.InboundItem:
+    """把同一私聊的若干普通消息合成一次提交：包络只组装一次，平台对象取最后一条。"""
+    last = items[-1]
+    attachments = [att for item in items for att in item.attachments]
+    platform_updates = dict(last.platform_updates)
+    platform_updates["_source_attachments"] = source_attachments_from_merged(attachments)
+    if any(item.platform_updates.get("_qq_input_modality") == "voice" for item in items):
+        platform_updates["_qq_input_modality"] = "voice"
+    text = _private_inbound_envelope(last.event, [item.block for item in items])
+    text = voice.append_reply_modality_hint(
+        text, platform_updates.get("_qq_input_modality"), True, last.behavior.voice_reply
+    )
+    return replace(
+        last,
+        text=text,
+        attachments=attachments,
+        platform_updates=platform_updates,
+        user_text="\n".join(item.user_text for item in items if item.user_text),
+    )
+
+
+def _runs(items: List[state.InboundItem]) -> List[List[state.InboundItem]]:
+    """按序切成“普通消息连续段 / 单条直达命令”，直达命令（entry_node_id）单独提交。"""
+    runs: List[List[state.InboundItem]] = []
+    for item in items:
+        if item.entry_node_id or not runs or runs[-1][-1].entry_node_id:
+            runs.append([item])
         else:
-            state._qq_queue.append(item)
-            state._qq_queue_by_key[item.stable_conversation_key] = item
-        state._qq_queue_condition.notify()
-    return True
+            runs[-1].append(item)
+    return runs
 
 
-async def _qq_queue_worker_forever() -> None:
-    while True:
-        async with state._qq_queue_condition:
-            while not state._qq_queue:
-                await state._qq_queue_condition.wait()
-            item = state._qq_queue.popleft()
-            state._qq_queue_by_key.pop(item.stable_conversation_key, None)
+async def submit_private_items(items: List[state.InboundItem]) -> bool:
+    ok = True
+    for run in _runs(items):
+        item = run[0] if run[0].entry_node_id else merge_private_items(run)
+        ok = await submit_inbound_item(item) and ok
+    return ok
 
-        reply_event: Optional[asyncio.Event] = None
-        if QQ_QUEUE_WAIT_FOR_REPLY:
-            reply_event = asyncio.Event()
-            state._qq_waiting_replies[item.stable_conversation_key] = reply_event
-        try:
-            await _submit_or_preempt_inbound(
-                bot=item.bot,
-                event=item.event,
-                channel=item.channel,
-                real_conversation_key=item.real_conversation_key,
-                stable_conversation_key=item.stable_conversation_key,
-                inbound_text=item.text,
-                user_text=item.user_text,
-                attachments=item.attachments,
-                is_dm=item.is_dm,
-                platform_updates=item.platform_updates,
-                entry_node_id=item.entry_node_id,
-            )
-            if reply_event is not None:
-                try:
-                    await asyncio.wait_for(reply_event.wait(), timeout=QQ_QUEUE_REPLY_TIMEOUT)
-                except asyncio.TimeoutError:
-                    logger.warning("QQ queue reply wait timed out conversation=%s timeout=%ss", item.real_conversation_key, QQ_QUEUE_REPLY_TIMEOUT)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("failed to process QQ queue item conversation=%s", item.real_conversation_key)
-        finally:
-            if reply_event is not None:
-                state._qq_waiting_replies.pop(item.stable_conversation_key, None)
-        if QQ_QUEUE_INTERVAL > 0:
-            await asyncio.sleep(QQ_QUEUE_INTERVAL)
+
+async def _submit_merged_batch(items: List[state.InboundItem]) -> None:
+    """防抖窗口到期后的提交；失败时经统一发送口提示用户。"""
+    last = items[-1]
+    try:
+        ok = await submit_private_items(items)
+    except Exception as exc:
+        logger.exception("submit merged private inbound failed")
+        ok, notice = False, f"无法连接到 Clonoth Agent：{exc}"
+    else:
+        notice = "Clonoth Agent 未接受本次请求。"
+    if not ok:
+        with contextlib.suppress(Exception):
+            await send._send_qq_message(last.bot, {"type": "private", "user_id": int(last.event.user_id)}, notice)
+
+
+MERGE: InboundMerge[state.InboundItem] = InboundMerge(_submit_merged_batch, size=lambda item: len(item.block))
