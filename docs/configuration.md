@@ -134,7 +134,7 @@ tools:
 config/nodes/*.yaml
 ```
 
-系统内建节点由所属内置插件通过 PLUGIN_META.nodes 声明（声明文件在 `engine/builtin/nodes/`）；`engine/system_nodes/` 与 `config/nodes/` 为文件来源兜底，优先级低于插件声明。
+系统内建节点由所属内置插件通过 PLUGIN_META.nodes 声明（声明文件在 `engine/builtin/nodes/`）；`config/nodes/` 为文件来源，优先级低于插件声明。
 
 一个典型节点如下：
 
@@ -170,6 +170,7 @@ prompt: |
 | `tool_mode` | 覆盖全局工具模式。支持 `native`、`fake-native`、`json`。 |
 | `output_mode` | 输出模式，支持 `tool_only` 或 `hybrid`。 |
 | `delegate_targets` | 允许委派的目标节点列表。 |
+| `switchable` | 设为 `false` 时节点只能被委派调用，不能作为会话入口：switch_node、`/v1/inbound` 指定 `entry_node_id`、定时任务指定入口都会被拒绝（`system.*` 与不存在的节点同样拒绝）。委派消息不受此限。默认 `true`。 |
 
 ### 工具访问控制
 

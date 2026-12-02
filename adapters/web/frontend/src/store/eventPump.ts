@@ -6,7 +6,9 @@
 // as parameters. Purpose: this module owns realtime side effects without importing the store singleton or
 // creating store dependency cycles.
 
-import { connectGlobalWS, disconnectGlobalWS, getSessionChildren } from '../api';import { maybeAutoApproveApprovalRequest, resetApprovalState } from './approvalManager';
+import { connectGlobalWS, disconnectGlobalWS, getSessionChildren, reportWebDelivery } from '../api';
+import { maybeAutoApproveApprovalRequest, resetApprovalState } from './approvalManager';
+import type { SupervisorEvent } from '../types/chat';
 export { autoApprovedApprovalIds } from './approvalManager';
 import { dispatchPluginEvent } from './pluginRuntime';
 import { reduceChatEvent } from './eventReducer';
@@ -31,6 +33,7 @@ import {
   _compactedSessionIds,
   getActiveConversation,
   getChildConversationId,
+  getConversationKey,
   getStringValue,
   mergeChildNodesFromSessionChildren,
   selectOrderedMessagesFromState,
@@ -39,6 +42,7 @@ import {
 import type { ChatStoreState, StoreGetter, StoreSetter } from './chatTypes';
 import {
   loadContextUsageIntoStore,
+  loadConversationListIntoStore,
   replayPendingApprovals,
   restoreGeneratingStateFromBackend,
 } from './sessionRecovery';
@@ -119,7 +123,6 @@ export function startEventPump(set: StoreSetter, get: StoreGetter): void {
   startChildrenPolling(set, get);
 
   connectGlobalWS(
-    0,
     (event) => {
       // [AutoC 2026-08-22] Plugin event tap: every incoming event reaches plugin
       // subscribers before the store reducer runs, regardless of whether the
@@ -129,6 +132,8 @@ export function startEventPump(set: StoreSetter, get: StoreGetter): void {
 
       let shouldReconcileTerminalTask = false;
       let shouldRefreshContextUsage = false;
+      // 路由进的顶层会话（代理子节点路由不算）：Web 回执以它为准。
+      let deliveredConversationId = '';
 
       maybeUpdateContextUsageFromEvent(event, get);
 
@@ -186,6 +191,7 @@ export function startEventPump(set: StoreSetter, get: StoreGetter): void {
         }
 
         const reducedState = reduceChatEvent(routedState, reducerEvent);
+        deliveredConversationId = conversationId;
         const conversations = syncConversationsAfterEvent(state.conversations, reducedState, reducerEvent, conversationId);
         const { generatingBySession, activeTaskBySession } = updateGeneratingByEvent({ ...state, conversations }, reducerEvent, conversationId);
         const isGenerating = isConversationGenerating(
@@ -224,6 +230,13 @@ export function startEventPump(set: StoreSetter, get: StoreGetter): void {
 
       maybeAutoApproveApprovalRequest(event, get);
 
+      if (deliveredConversationId && event.type === 'outbound_message') {
+        const conversation = get().conversations.find((item) => item.id === deliveredConversationId);
+        if (conversation) {
+          reportWebDelivery(event, { sessionId: conversation.sessionId, conversationKey: getConversationKey(conversation) });
+        }
+      }
+
       if (shouldReconcileTerminalTask) {
         set((state) => ({ conversations: sortConversationsByRecency(state.conversations) }));
         const activeAfterTerminal = getActiveConversation(get());
@@ -237,30 +250,39 @@ export function startEventPump(set: StoreSetter, get: StoreGetter): void {
       }
     },
     () => {
-      const wasReconnecting = get().connectionStatus === 'reconnecting';
       set({ connectionStatus: 'open' });
-      if (wasReconnecting) {
-        const state = get();
-        const active = state.conversations.find((conversation) => conversation.id === state.activeConversationId);
-        if (active?.sessionId) {
-          void (async () => {
-            // [AutoC 2026-06-18] Why: reconnect recovery previously fetched pending
-            // approvals while history hydration was still in flight. Synthetic
-            // approval_requested events could then render before their tool cards.
-            // How: rebuild the active session history first, restore running flags
-            // without launching another history reload, then replay pending approvals.
-            // Purpose: WebSocket resubscribe presents approval prompts on the correct
-            // recovered message/tool card.
-            await loadSessionHistoryIntoStore(active.id, active.sessionId, set, get);
-            await restoreGeneratingStateFromBackend(active.id, active.sessionId, set, get, { reloadHistory: false });
-            await replayPendingApprovals(active.sessionId, set, get);
-          })();
-        }
-      }
     },
     () => {
       set({ connectionStatus: 'reconnecting' });
       reconnectTimer = setTimeout(() => startEventPump(set, get), 2000);
+    },
+    (tooLarge) => {
+      // 断线期间的事件由服务端按 last_seq 补发、走上面同一条 onEvent。补不了时（历史已过期、
+      // 还没有游标）重新拉取会话列表与当前会话；单个事件超过分片上限时，它属于其他会话就只把
+      // 那个会话标为需刷新（切换过去时重新拉取），属于当前会话或无法判断归属时重载当前会话。
+      if (tooLarge) {
+        const state = get();
+        const owner = tooLarge.sessionId
+          ? resolveEventConversationId(state, { session_id: tooLarge.sessionId, type: 'event_too_large', payload: {} } as SupervisorEvent)
+          : '';
+        if (owner && owner !== state.activeConversationId && state.conversations.some((c) => c.id === owner)) {
+          set((s) => ({ staleConversationIds: { ...s.staleConversationIds, [owner]: true } }));
+          return;
+        }
+      } else {
+        void loadConversationListIntoStore(set, get).catch(() => undefined);
+      }
+      const state = get();
+      const active = state.conversations.find((conversation) => conversation.id === state.activeConversationId);
+      if (!active?.sessionId) return;
+      void (async () => {
+        // [AutoC 2026-06-18] Rebuild history first, then restore running flags without
+        // another history reload, then replay pending approvals, so approval prompts
+        // land on the recovered tool cards.
+        await loadSessionHistoryIntoStore(active.id, active.sessionId, set, get);
+        await restoreGeneratingStateFromBackend(active.id, active.sessionId, set, get, { reloadHistory: false });
+        await replayPendingApprovals(active.sessionId, set, get);
+      })();
     },
   );
 }

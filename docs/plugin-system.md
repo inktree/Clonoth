@@ -107,7 +107,7 @@ Hook 的目标是把推理循环中的横切逻辑移出 `engine/inference/ai_st
 | `before_step` | `loop_state`、`step_count` |
 | `before_tool_call` | 整轮检查时有 `pseudo_calls`、`real_tool_calls`；单个真实工具检查时有 `real_tool_calls` |
 | `after_tool_call` | `loop_state`、`tool_result`、`tool_attachments` |
-| `after_llm_call` | `loop_state` |
+| `after_llm_call` | `loop_state`、`call_provider(provider, messages=None, reason="")`（发一次替代请求，复用格式转换、请求 ID、流式、取消与抢占；`reason` 写入审计 `replace_reason`，也是被它替代的请求的作废原因） |
 | `before_response` | `loop_state` |
 | `on_task_end` | `loop_state`、`step_count`、`task_action` |
 | `on_task_error` | `loop_state`、`step_count` |
@@ -142,7 +142,7 @@ engine 推理进程（async afire）：
 | --- | --- | --- |
 | `before_prompt_build` | 初始 messages 组装完成后、发送 LLM 前。 | 过程性拦截；向 prompt 贡献内容应优先用 prompt sections。 |
 | `before_step` | 每轮推理开始前。 | 取消检查、preempt 注入、上下文压缩。 |
-| `after_llm_call` | provider 返回 `ProviderResponse` 后。 | 统计 token 用量。 |
+| `after_llm_call` | provider 返回 `ProviderResponse` 后。 | 替换响应（备用渠道、回复质量检查）：设置 `ctx.response`。钩子链结束后，本步发出过但最终没被采用的请求由宿主统一发 `llm_request_aborted` 作废（原因取替代它的那次 `call_provider` 的 `reason`，钩子自建的响应记为 `replaced`）；`channels.response_notices` 为用户可见说明。 |
 | `before_tool_call` | 工具执行前。 | finish 并列保护、审批、工具策略。 |
 | `terminal_tool` | 终止型伪工具（finish/ask）实际执行前。 | preempt 拦截：channels 的 `intercepted` 表示已写拦截结果、跳过执行但任务继续。 |
 | `execute_tool` | 真实工具执行策略点（start 事件后、执行前）。 | 执行策略接管：channels 的 `execution`（awaitable 或 async_started 标记），单主。授权仍归 before_tool_call。 |
@@ -167,7 +167,6 @@ supervisor 进程（sync fire）：`on_inbound_message`、`on_schedule_tick`、`
 | `FinishGuardHandler` | `finish_guard` | `before_tool_call` | 100 | 拒绝 `finish()` 与其他非 `intermediate_reply()` 工具在同一轮同时调用，避免任务终止后遗漏其他工具结果。 |
 | `ApprovalHandler` | `approval` | `before_tool_call` | 90 | 在真实工具执行前调用 `RunContext` 上可用的审批接口，并把审批结果归一化为 `HookResult`。 |
 | `AttachmentCollector` | `attachment_collector` | `after_tool_call` | 0 | 从真实工具结果中收集附件，写入局部附件列表和 loop state，供最终输出选择。 |
-| `UsageTracker` | `usage_tracker` | `after_llm_call` | 0 | 读取 `ProviderResponse.usage`，累加到 `RunContext.total_usage`。 |
 | `PlaintextRetryHandler` | `plaintext_retry` | `before_response` | 0 | 处理没有工具调用的纯文本响应。hybrid 模式下生成隐式 finish；tool-only 模式下追加重试提示，超过次数后失败。 |
 | `ContextSnapshotSaver` | `context_snapshot_saver` | `on_task_end`、`on_task_error` | 0 | 保存循环上下文快照，并把 `context_ref` 和 `snapshot_saved` 写入 `ctx.extra`。 |
 | `SpillPolicy` | `spill_policy` | `after_tool_call` | 0 | 工具结果截断与 artifact 溢出策略，经 `result_override` 通道改写结果呈现。 |
@@ -399,7 +398,7 @@ def register(ctx) -> None:
 
 ### nodes face（engine + supervisor 进程）
 
-插件声明节点，Paradox 式覆盖语义：**插件声明 > engine/system_nodes/ > config/nodes/**。声明即生效，卸载插件自动回落到文件来源。
+插件声明节点，Paradox 式覆盖语义：**插件声明 > config/nodes/**。声明即生效，卸载插件自动回落到文件来源。
 
 ```python
 # 命令式（register(ctx) 或 wants_context 的 handler 构造里）

@@ -3,14 +3,14 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import sqlite3
 import time
-import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
+
+from clonoth_fs import commit_temp, discard_temp, open_temp
 
 from .types import Event
 
@@ -39,6 +39,8 @@ class OutboundRecord:
     replay_generation: int = 0
     record_type: str = "outbound_message"
     sent_at: float = 0.0
+    # 尚未成功上报给 supervisor 的投递回执（JSON）；与状态变更同事务写入，上报成功后清空。
+    receipt_json: str = ""
 
 
 class OutboundStore:
@@ -128,6 +130,13 @@ class OutboundStore:
         row = self._db.execute("SELECT value FROM metadata WHERE key='processed_seq'").fetchone()
         return int(row[0]) if row else 0
 
+    def reset_processed_seq(self, seq: int) -> None:
+        """把持久游标直接设为服务端当前 seq（仅用于 history_expired：服务端 seq 可能比游标小）。"""
+        with self._transaction():
+            self._db.execute(
+                "UPDATE metadata SET value=? WHERE key='processed_seq'", (str(max(0, int(seq))),),
+            )
+
     @staticmethod
     def _create_schema_on(db: sqlite3.Connection) -> None:
         db.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -142,7 +151,8 @@ class OutboundStore:
                 owner TEXT NOT NULL DEFAULT '', lease_until REAL NOT NULL DEFAULT 0,
                 replay_generation INTEGER NOT NULL DEFAULT 0,
                 record_type TEXT NOT NULL DEFAULT 'outbound_message',
-                sent_at REAL NOT NULL DEFAULT 0
+                sent_at REAL NOT NULL DEFAULT 0,
+                receipt_json TEXT NOT NULL DEFAULT ''
             )"""
         )
         db.execute("CREATE UNIQUE INDEX outbound_event_id ON outbound(record_type,event_id) WHERE event_id<>''")
@@ -161,10 +171,16 @@ class OutboundStore:
         table_sql = str(self._db.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='outbound'"
         ).fetchone()[0])
-        if {
+        if not ({
             "owner", "lease_until", "replay_generation", "record_type", "sent_at",
-        }.issubset(columns) and "delivering" in table_sql:
-            return
+        }.issubset(columns) and "delivering" in table_sql):
+            self._rebuild_first_round_table()
+        columns = {row[1] for row in self._db.execute("PRAGMA table_info(outbound)")}
+        if "receipt_json" not in columns:
+            with self._transaction():
+                self._db.execute("ALTER TABLE outbound ADD COLUMN receipt_json TEXT NOT NULL DEFAULT ''")
+
+    def _rebuild_first_round_table(self) -> None:
         # Upgrade the first-round schema in one explicit transaction.
         with self._transaction():
             self._db.execute("ALTER TABLE outbound RENAME TO outbound_old")
@@ -211,8 +227,10 @@ class OutboundStore:
             raise
 
     def _publish_legacy_database(self, raw: dict[str, Any]) -> None:
-        """Build/validate a temporary DB, then atomically publish it."""
-        temporary = self.path.with_name(f".{self.path.name}.{os.getpid()}.{uuid.uuid4().hex}.migrating")
+        """Build/validate the DB in a clonoth_fs temp file, then publish it atomically."""
+        # SQLite opens the empty temp file by path (an empty file is an empty DB);
+        # commit_temp fsyncs it, sets the mode and replaces the target.
+        handle, temporary = open_temp(self.path)
         db: sqlite3.Connection | None = None
         try:
             db = self._connect(temporary, wal=False)
@@ -250,12 +268,11 @@ class OutboundStore:
                 raise sqlite3.DatabaseError("legacy migration marker missing")
             db.close()
             db = None
-            os.replace(temporary, self.path)
-        except Exception:
+            commit_temp(handle, temporary, self.path)
+        except BaseException:
             if db is not None:
                 db.close()
-            if temporary.exists():
-                temporary.unlink()
+            discard_temp(handle, temporary)
             raise
 
     @staticmethod
@@ -268,6 +285,7 @@ class OutboundStore:
             status=row["status"], owner=row["owner"], lease_until=float(row["lease_until"]),
             replay_generation=int(row["replay_generation"]),
             record_type=row["record_type"], sent_at=float(row["sent_at"]),
+            receipt_json=row["receipt_json"],
         )
 
     def _find(
@@ -367,12 +385,21 @@ class OutboundStore:
             if cursor.rowcount != 1:
                 raise OutboundOwnershipError(f"outbox release ownership lost: {record.key}")
 
-    def acknowledge(self, record: OutboundRecord, *, owner: str) -> None:
-        """Atomically commit sent row and cursor, validating the current owner."""
+    @staticmethod
+    def _receipt(receipt: dict[str, Any] | None) -> str:
+        return json.dumps(receipt, ensure_ascii=False) if receipt else ""
+
+    def acknowledge(
+        self, record: OutboundRecord, *, owner: str, receipt: dict[str, Any] | None = None,
+    ) -> None:
+        """Atomically commit sent row, cursor and (optional) unreported receipt, validating the owner."""
+        raw = self._receipt(receipt)
         with self._transaction():
             cursor = self._db.execute(
-                "UPDATE outbound SET status='sent',owner='',lease_until=0,next_retry=0,sent_at=? WHERE key=? AND status='delivering' AND owner=?",
-                (time.time(), record.key, owner),
+                """UPDATE outbound SET status='sent',owner='',lease_until=0,next_retry=0,sent_at=?,
+                receipt_json=CASE WHEN ?='' THEN receipt_json ELSE ? END
+                WHERE key=? AND status='delivering' AND owner=?""",
+                (time.time(), raw, raw, record.key, owner),
             )
             if cursor.rowcount != 1:
                 raise OutboundOwnershipError(f"outbox ack ownership lost: {record.key}")
@@ -382,21 +409,24 @@ class OutboundStore:
                     (record.seq,),
                 )
         record.status, record.owner = "sent", ""
+        record.receipt_json = raw or record.receipt_json
 
     def mark_failed(
         self, record: OutboundRecord, error: BaseException, *, owner: str,
         initial_delay: float, max_delay: float, now: float | None = None,
+        receipt: dict[str, Any] | None = None,
     ) -> float:
         attempt = record.attempt + 1
+        raw = self._receipt(receipt)
         delay = max(0.05, min(max_delay, initial_delay * (2 ** min(attempt - 1, 30))))
         next_retry = (time.time() if now is None else now) + delay
         last_error = f"{type(error).__name__}: {error}"[:2000]
         with self._transaction():
             cursor = self._db.execute(
                 """UPDATE outbound SET status='pending',owner='',lease_until=0,
-                attempt=?,last_error=?,next_retry=?
+                attempt=?,last_error=?,next_retry=?,receipt_json=CASE WHEN ?='' THEN receipt_json ELSE ? END
                 WHERE key=? AND status='delivering' AND owner=?""",
-                (attempt, last_error, next_retry, record.key, owner),
+                (attempt, last_error, next_retry, raw, raw, record.key, owner),
             )
             if cursor.rowcount != 1:
                 raise OutboundOwnershipError(f"outbox failure ownership lost: {record.key}")
@@ -404,15 +434,19 @@ class OutboundStore:
         record.status, record.owner = "pending", ""
         return delay
 
-    def mark_dead_letter(self, record: OutboundRecord, error: BaseException, *, owner: str) -> None:
+    def mark_dead_letter(
+        self, record: OutboundRecord, error: BaseException, *, owner: str,
+        receipt: dict[str, Any] | None = None,
+    ) -> None:
         attempt = record.attempt + 1
         last_error = f"{type(error).__name__}: {error}"[:2000]
+        raw = self._receipt(receipt)
         with self._transaction():
             cursor = self._db.execute(
                 """UPDATE outbound SET status='dead_letter',owner='',lease_until=0,
-                attempt=?,last_error=?,next_retry=0
+                attempt=?,last_error=?,next_retry=0,receipt_json=CASE WHEN ?='' THEN receipt_json ELSE ? END
                 WHERE key=? AND status='delivering' AND owner=?""",
-                (attempt, last_error, record.key, owner),
+                (attempt, last_error, raw, raw, record.key, owner),
             )
             if cursor.rowcount != 1:
                 raise OutboundOwnershipError(f"outbox dead-letter ownership lost: {record.key}")
@@ -489,6 +523,28 @@ class OutboundStore:
                     )
                     removed += max(0, cursor.rowcount)
         return removed
+
+    def set_receipt(self, record: OutboundRecord, receipt: dict[str, Any]) -> None:
+        """Queue a receipt for a row whose state changed outside a claim (pending expiry)."""
+        raw = self._receipt(receipt)
+        with self._transaction():
+            self._db.execute("UPDATE outbound SET receipt_json=? WHERE key=?", (raw, record.key))
+        record.receipt_json = raw
+
+    def unreported_receipts(self, limit: int = 50) -> list[tuple[str, str]]:
+        """(key, receipt_json) of rows whose latest receipt has not reached the supervisor yet."""
+        rows = self._db.execute(
+            "SELECT key,receipt_json FROM outbound WHERE receipt_json<>'' ORDER BY seq,received_at LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+        return [(row["key"], row["receipt_json"]) for row in rows]
+
+    def clear_receipt(self, key: str, receipt_json: str) -> None:
+        """Mark a receipt reported; a newer receipt written meanwhile is kept."""
+        with self._transaction():
+            self._db.execute(
+                "UPDATE outbound SET receipt_json='' WHERE key=? AND receipt_json=?", (key, receipt_json),
+            )
 
     def due(self, now: float | None = None) -> list[OutboundRecord]:
         current = time.time() if now is None else now
