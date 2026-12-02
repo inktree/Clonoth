@@ -448,7 +448,7 @@ if routes is not None:
 
 插件可声明前端贡献，web 前端启动时从 `/v1/plugins` 读取 manifest 消费：
 
-- `panels`：iframe 面板，`slot: "right"`（聊天右栏）或 `"settings"`（设置区独立 tab）。面板内用 `window.parent.__CLONOTH_BOOT__` 取 token/sessionId；宿主自动注入主题变量与滚动条规则。声明 `replaces: "files"` 时在同一 overlayId 上与宿主内置面板竞争，`priority` 缺省 50，高于宿主内置的 0，卸载后自动回落内置实现。
+- `panels`：iframe 面板，`slot: "right"`（聊天右栏）或 `"settings"`（设置区独立 tab）。面板内用 `window.parent.__CLONOTH_BOOT__` 取 token/sessionId；宿主自动注入主题变量与滚动条规则，以及共享的提示词结构编辑器样式（`ple-*` 类名，见 [configuration.md](configuration.md)「提示词预设」）。声明 `replaces: "files"` 时在同一 overlayId 上与宿主内置面板竞争，`priority` 默认 50，高于宿主内置的 0，卸载后自动回落内置实现。
 - `slots`：槽位脚本，`script` 为 ES module 源码（或 `{"file": "client/x.js"}` 引用文件）。上下文 `{ el, data, api, state, events }`；`mode: "replace"` 可接管整个槽位。
 - `styles`：全局 CSS（或 `{"file": ...}` 引用）。
 

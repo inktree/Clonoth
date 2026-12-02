@@ -8,6 +8,8 @@ description: "QQ Bot 综合入口。支持联网搜索、定时任务、重启�
 delegate_targets:
   - bootstrap.executor
   - bootstrap.cmd_reviewer
+  - draw.novelai_planner
+  - draw.image_gen
 tool_access:
   mode: allowlist
   allow:
@@ -17,5 +19,6 @@ tool_access:
     - manage_schedule
     - manage_workers
     - qq_forward
+    - save_draw_character
 skills:
   mode: none

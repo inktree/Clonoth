@@ -275,6 +275,10 @@ def load_text_file(path: Path, default: str = "") -> str:
         return default
 
 
+# 本地配置与入库模板：含现场信息或用户修改的配置 foo.ext 不入库，仓库只版本化同目录的
+# foo.example.ext。节点 include（engine/prompt.py）与 draw 插件（plugins/draw/paths.py、admin.py）
+# 都用这里的命名与「本地优先、缺失用模板」规则；只读，不替用户创建本地文件。
+
 def example_template_path(path: Path) -> Path:
     """本地配置 ``foo.ext`` 对应的入库模板 ``foo.example.ext``（同目录）。"""
     return path.with_name(f"{path.stem}.example{path.suffix}")

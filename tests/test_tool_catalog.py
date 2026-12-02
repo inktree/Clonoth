@@ -67,10 +67,13 @@ def test_skeleton_tools_go_through_every_tool_mode(tool_mode):
     assert "tool_help" in prompt + str(api_tools)
 
 
-def test_tool_help_returns_only_visible_tools():
+def test_tool_help_returns_only_visible_tools(monkeypatch):
+    import engine.inference.pseudo_tools as pt
+
     specs = [_spec("a", 5), _spec("hidden", 5)]
     registry = SimpleNamespace(list_specs=lambda: specs)
-    node = Node(id="n", type="ai", tool_access=ToolAccess(mode="all", deny=["hidden"]))
+    monkeypatch.setattr(pt.tool_visibility_registry, "hidden", lambda node, root: ({"hidden"}, set()))
+    node = Node(id="n", type="ai", tool_access=ToolAccess(mode="all"))
     result = tool_catalog.tool_help(node_full_tools(registry, node, None), ["a", "hidden", "nope"])
     assert [t["name"] for t in result["tools"]] == ["a"]
     assert result["tools"][0]["parameters"]["properties"]["action"]["description"] == "x" * 50

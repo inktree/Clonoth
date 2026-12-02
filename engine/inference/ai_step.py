@@ -50,7 +50,7 @@ from ..tool_step import (
     truncate_tool_result,
 )
 from clonoth_runtime import get_int, load_runtime_config
-from toolbox.context import ToolContext, platform_user_id_from_task_context
+from toolbox.context import ToolContext, platform_is_admin_from_task_context, platform_user_id_from_task_context
 # Provider 请求视图在此完成动态上下文重排及反序列化格式转换。
 from .tool_format import (
     ParsedToolCall,
@@ -593,6 +593,7 @@ async def _execute_real_tools(
         parent_session_id=getattr(ls.rctx, "parent_session_id", "") or "",
         conversation_key=str((getattr(ls.rctx, "task_context", None) or {}).get("conversation_key", "")).strip(),
         platform_user_id=platform_user_id_from_task_context(getattr(ls.rctx, "task_context", None)),
+        platform_is_admin=platform_is_admin_from_task_context(getattr(ls.rctx, "task_context", None)),
         # [AutoC 2026-05-31] Why: the context object is created before iterating
         # individual real tool calls. How: initialize node_id here and set
         # tool_call_id inside each loop iteration below. Purpose: approval requests
@@ -1140,6 +1141,7 @@ async def run_ai_node(
     from ..context import EngineContext
     from providers import registry as _provider_registry
     from engine.faces.prompt_sections import prompt_section_registry as _prompt_sections
+    from engine.faces.tool_visibility import tool_visibility_registry as _tool_visibility
 
     _engine_ctx = EngineContext(
         providers=_provider_registry,
@@ -1152,6 +1154,9 @@ async def run_ai_node(
     # unloadable through one ledger.
     _engine_ctx.contributions.mount("prompt_sections", _prompt_sections)
     _engine_ctx.contributions.mount("tools", registry)
+    # tool_visibility face: plugin filters that hide unavailable real tools /
+    # delegate targets; consumed by build_node_tool_specs and dispatch refresh.
+    _engine_ctx.contributions.mount("tool_visibility", _tool_visibility)
     # [AutoC 2026-08-30] nodes face: plugin-declared nodes (Paradox-style
     # override of file-sourced nodes). Storage is module-level, so mounting a
     # fresh thin face per ai_step call shares the same declarations.

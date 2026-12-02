@@ -18,6 +18,7 @@ REPO = Path(__file__).resolve().parents[1]
 @pytest.mark.parametrize("node_id", [
     "qq.orchestrator",               # QQ 群聊/私聊的入口（生产绝大多数入站）
     "bootstrap.shell_orchestrator",  # 默认入口
+    "draw.novelai_planner",          # QQ 画图直达命令；它同时是 qq.orchestrator 的委派目标
 ])
 def test_repo_entry_nodes_used_in_production_pass(node_id):
     assert SupervisorState.entry_node_error(SimpleNamespace(workspace_root=REPO), node_id) == ""
@@ -44,7 +45,7 @@ def state(tmp_path):
 
 
 def _inbound_events(st: SupervisorState) -> list[dict]:
-    return [e for e in st.eventlog.list_all_events() if e.get("type") == "inbound_message"]
+    return [e for e in st.eventlog.iter_from(0) if e.get("type") == "inbound_message"]
 
 
 def test_inbound_route_rejects_bad_entry_and_accepts_valid_and_dispatch(state, tmp_path):

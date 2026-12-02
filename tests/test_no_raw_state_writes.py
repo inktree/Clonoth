@@ -22,6 +22,10 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("toolbox/builtins/system.py", "write_text"): "user file edit (E3)",
     # Per-call raw tool output under a unique artifact name, read back only by the same task.
     ("engine/tool_step.py", "write_text"): "unique tool-result artifact",
+    # Per-request payload temp files for the NovelAI client, unique name, deleted after use.
+    ("plugins/draw/backends/novelai.py", "write_text"): "unique request payload temp file",
+    # Cleanup throttle timestamp; an unreadable value only triggers one extra cleanup.
+    ("tools/drawtools/cleanup.py", "write_text"): "throttle marker, corruption harmless",
     # Rotation renames append-only logs in place (events.jsonl -> .1), not an overwrite.
     ("engine/data_cleanup.py", "rename"): "log rotation",
     # Plugin enable/disable renames the entry to/from *.disabled; nothing is rewritten.
