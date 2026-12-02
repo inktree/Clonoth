@@ -50,14 +50,13 @@ from .types import (
     MimoAudioConfigPublic,
     MimoAudioConfigSecret,
     MimoAudioConfigUpdateIn,
-    OpenAIConfigPublic,
-    OpenAIConfigSecret,
-    OpenAIConfigUpdateIn,
-    ProviderUpdateIn,
-    ActiveProviderIn,
+    MainModelIn,
+    ChannelModelsIn,
+    ChannelTestIn,
+    ChannelRefUpdateIn,
+    ChannelUpdateIn,
     FallbacksUpdateIn,
     ModelVisionIn,
-    SystemModelUpdateIn,
     OpRequestIn,
     OpRequestOut,
     OutboundMessageIn,
@@ -79,7 +78,9 @@ from .types import (
 from .admin_api import create_admin_router
 from .admin_api import get_admin_token, get_web_auth, init_web_auth, verify_admin_token
 from engine.model import resolve_provider
+from clonoth_channels import ChannelError
 from engine.node import load_node
+from clonoth_fs import atomic_write_json
 from clonoth_runtime import load_runtime_config
 from .local_onnx_tts import LocalOnnxTts, config_from_mapping
 from .panel_auth import PanelAuth
@@ -89,12 +90,6 @@ logger = logging.getLogger(__name__)
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
-
-
-def _provider_public_value(cfg: Any, key: str) -> str:
-    if isinstance(cfg, dict):
-        return str(cfg.get(key) or "")
-    return str(getattr(cfg, key, "") or "")
 
 
 def _resolve_session_active_node_effective(
@@ -120,47 +115,19 @@ def _resolve_session_active_node_effective(
         })
         return result
 
-    providers_payload = cs.get_providers_public()
-    provider_blocks = (
-        providers_payload.get("providers", {}) if isinstance(providers_payload, dict)
-        else getattr(providers_payload, "providers", {})
-    )
-    provider_configs: dict[str, dict[str, str]] = {}
-    for name, cfg in provider_blocks.items():
-        provider_configs[str(name)] = {
-            "model": _provider_public_value(cfg, "model"),
-            "base_url": _provider_public_value(cfg, "base_url"),
-        }
-
-    active_provider = str(
-        providers_payload.get("active_provider", "") if isinstance(providers_payload, dict)
-        else getattr(providers_payload, "active_provider", "")
-    ) or "openai"
-    default_model = (
-        provider_configs.get(active_provider, {}).get("model")
-        or provider_configs.get("openai", {}).get("model")
-        or ""
-    )
     route_session_id = str(result.get("session_id") or session_id or "").strip()
     override = st.get_session_provider_override(route_session_id) or {}
-    rp = resolve_provider(
-        Path(st.workspace_root),
-        node,
-        default_model,
-        session_override=override,
-        provider_configs=provider_configs,
-        # [AutoC 2026-06-16] Why: /active_node must mirror the engine runner's
-        # provider selection. How: use config.yaml provider as the default channel
-        # for nodes without node.provider. Purpose: the header shows the same
-        # provider/model that the next task will use.
-        default_provider_type=active_provider,
-    )
+    try:
+        rp = resolve_provider(Path(st.workspace_root), node, session_override=override)
+    except ChannelError:
+        result.update({"effective_provider": "", "effective_model": "", "effective_base_url": "",
+                       "effective_channel": ""})
+        return result
     result.update({
         "effective_provider": rp.provider_type,
         "effective_model": rp.model,
-        "effective_base_url": rp.base_url or "",
-        "node_provider": node.provider or "",
-        "node_model": node.model or "",
+        "effective_base_url": rp.base_url,
+        "effective_channel": rp.channel_id,
     })
     return result
 
@@ -288,6 +255,21 @@ def _path_matches_template(path: str, template: str) -> bool:
         else:
             return False
     return i == len(ps)
+
+
+async def check_channel(channel_id: str, body: ChannelTestIn | None = None, *, cs: Any) -> dict[str, Any]:
+    """用已保存的渠道（可换模型）发一次极小的真实请求，返回是否可用（engine.channel_probe）。"""
+    import dataclasses
+    from clonoth_runtime import load_runtime_config
+    from engine.channel_probe import probe_channel
+    try:
+        ch = cs.get_channel_secret(channel_id)
+        model = (body.model if body else "").strip()
+        if model:
+            ch = dataclasses.replace(ch, model=model)
+        return await probe_channel(ch, runtime_cfg=load_runtime_config(cs.root))
+    except ValueError as e:  # unknown channel / no model / no key / unregistered type
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 def create_app(
@@ -435,63 +417,23 @@ def create_app(
         cs: ConfigStore = app.state.config_store
         return cs.get_public()
 
-    @app.get("/v1/config/openai", response_model=OpenAIConfigPublic)
-    async def get_openai_config_public() -> OpenAIConfigPublic:
-        cs: ConfigStore = app.state.config_store
-        return cs.get_openai_public()
-
-    @app.get("/v1/config/openai/secret", response_model=OpenAIConfigSecret)
-    async def get_openai_config_secret(request: Request) -> OpenAIConfigSecret:
-        verify_admin_token(request)
-        cs: ConfigStore = app.state.config_store
-        return cs.get_openai_secret()
-
-    @app.post("/v1/config/openai", response_model=AppConfigPublic)
-    async def update_openai_config(body: OpenAIConfigUpdateIn, request: Request) -> AppConfigPublic:
-        verify_admin_token(request)
-        cs: ConfigStore = app.state.config_store
-        st: SupervisorState = app.state.state
-
-        out = cs.update_openai(body)
-        st.eventlog.append(
-            session_id="__system__",
-            component="supervisor",
-            type_="config_updated",
-            payload={
-                "provider": out.provider,
-                "openai": out.openai.model_dump(mode="json"),
-                "ts": _now().isoformat(),
-            },
-        )
-        return out
-
     @app.get("/v1/config/mimo-audio", response_model=MimoAudioConfigPublic)
     async def get_mimo_audio_config(request: Request) -> MimoAudioConfigPublic:
         verify_admin_token(request)
-        cs: ConfigStore = app.state.config_store
-        return cs.get_mimo_audio_public()
+        return app.state.config_store.get_mimo_audio_public()
 
     @app.get("/v1/config/mimo-audio/secret", response_model=MimoAudioConfigSecret)
     async def get_mimo_audio_config_secret(request: Request) -> MimoAudioConfigSecret:
         verify_admin_token(request)
-        cs: ConfigStore = app.state.config_store
-        return cs.get_mimo_audio_secret()
+        return app.state.config_store.get_mimo_audio_secret()
 
     @app.post("/v1/config/mimo-audio", response_model=MimoAudioConfigPublic)
     async def update_mimo_audio_config(body: MimoAudioConfigUpdateIn, request: Request) -> MimoAudioConfigPublic:
         verify_admin_token(request)
-        cs: ConfigStore = app.state.config_store
         st: SupervisorState = app.state.state
-        out = cs.update_mimo_audio(body)
-        st.eventlog.append(
-            session_id="__system__",
-            component="supervisor",
-            type_="config_updated",
-            payload={
-                "mimo_audio": out.model_dump(mode="json"),
-                "ts": _now().isoformat(),
-            },
-        )
+        out = app.state.config_store.update_mimo_audio(body)
+        st.eventlog.append(session_id="__system__", component="supervisor", type_="config_updated",
+                           payload={"mimo_audio": out.model_dump(mode="json"), "ts": _now().isoformat()})
         return out
 
     @app.post("/v1/config/reload", response_model=ConfigReloadOut)
@@ -499,99 +441,105 @@ def create_app(
         verify_admin_token(request)
         cs: ConfigStore = app.state.config_store
         st: SupervisorState = app.state.state
-
         cs.reload()
-        out = cs.get_public()
-        st.eventlog.append(
-            session_id="__system__",
-            component="supervisor",
-            type_="config_reloaded",
-            payload={"ts": _now().isoformat()},
-        )
-        return ConfigReloadOut(ok=True, config=out)
+        st.eventlog.append(session_id="__system__", component="supervisor", type_="config_reloaded",
+                           payload={"ts": _now().isoformat()})
+        return ConfigReloadOut(ok=True, config=cs.get_public())
 
     # ================================================================
-    #  Multi-provider config API
+    #  Channels (data/config.yaml channels / fallbacks / node_models)
     # ================================================================
 
-    # [2026-06-07] Why: PUT/DELETE/set-active responses were missing the
-    # registered provider list, causing the frontend dropdown to disappear
-    # after any mutation. How: extract a helper that appends registered to
-    # every provider response. Purpose: the add-channel dropdown persists.
-    def _with_registered(result: dict[str, Any]) -> dict[str, Any]:
+    def _channels_out(result: dict[str, Any]) -> dict[str, Any]:
         from providers import registry as provider_registry
         result["registered"] = provider_registry.list()
         return result
 
-    @app.get("/v1/config/providers")
-    async def get_providers(request: Request) -> dict[str, Any]:
-        verify_admin_token(request)
-        cs: ConfigStore = app.state.config_store
-        return _with_registered(cs.get_providers_public())
+    def _config_call(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
-    @app.put("/v1/config/providers/{name}")
-    async def upsert_provider(name: str, body: ProviderUpdateIn, request: Request) -> dict[str, Any]:
+    def _log_channel_change(what: str) -> None:
+        st: SupervisorState = app.state.state
+        st.eventlog.append(session_id="__system__", component="supervisor", type_="config_updated",
+                           payload={"channels": what, "ts": _now().isoformat()})
+
+    @app.get("/v1/config/channels")
+    async def get_channels(request: Request) -> dict[str, Any]:
+        verify_admin_token(request)
+        return _channels_out(app.state.config_store.get_channels_public())
+
+    @app.put("/v1/config/channels/{channel_id}")
+    async def upsert_channel(channel_id: str, body: ChannelUpdateIn, request: Request) -> dict[str, Any]:
         verify_admin_token(request)
         from providers import registry as provider_registry
-        if name not in provider_registry.list():
-            raise HTTPException(status_code=400, detail=f"Unknown provider '{name}'. Available: {provider_registry.list()}")
-        cs: ConfigStore = app.state.config_store
-        return _with_registered(cs.upsert_provider(name, base_url=body.base_url, api_key=body.api_key, model=body.model))
+        if body.type is not None and body.type.strip().lower() not in provider_registry.list():
+            raise HTTPException(status_code=400, detail=f"未知类型 '{body.type}'，可选：{provider_registry.list()}")
+        out = _config_call(app.state.config_store.upsert_channel, channel_id, **body.model_dump())
+        _log_channel_change(f"upsert {channel_id}")
+        return _channels_out(out)
 
-    @app.delete("/v1/config/providers/{name}")
-    async def delete_provider(name: str, request: Request) -> dict[str, Any]:
+    @app.post("/v1/config/channels/{channel_id}/test")
+    async def test_channel(channel_id: str, request: Request, body: ChannelTestIn | None = None) -> dict[str, Any]:
         verify_admin_token(request)
-        cs: ConfigStore = app.state.config_store
-        try:
-            return _with_registered(cs.delete_provider(name))
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+        return await check_channel(channel_id, body, cs=app.state.config_store)
 
-    @app.put("/v1/config/active-provider")
-    async def set_active_provider(body: ActiveProviderIn, request: Request) -> dict[str, Any]:
+    @app.delete("/v1/config/channels/{channel_id}")
+    async def delete_channel(channel_id: str, request: Request) -> dict[str, Any]:
         verify_admin_token(request)
-        cs: ConfigStore = app.state.config_store
-        try:
-            return _with_registered(cs.set_active_provider(body.provider))
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+        out = _config_call(app.state.config_store.delete_channel, channel_id)
+        _log_channel_change(f"delete {channel_id}")
+        return _channels_out(out)
 
-    @app.put("/v1/config/fallbacks")
-    async def update_fallbacks(body: FallbacksUpdateIn, request: Request) -> dict[str, Any]:
+    @app.put("/v1/config/main-model")
+    async def set_main_model(body: MainModelIn, request: Request) -> dict[str, Any]:
+        """Change the main model (used by !model / /切换模型)."""
         verify_admin_token(request)
+        cid = _config_call(app.state.config_store.set_main_model, body.model)
+        _log_channel_change(f"model {cid} -> {body.model}")
+        return {"channel": cid, "model": body.model.strip()}
+
+    @app.post("/v1/config/channels/models")
+    async def pull_channel_models(body: ChannelModelsIn, request: Request) -> dict[str, Any]:
+        verify_admin_token(request)
+        import clonoth_model_list
         cs: ConfigStore = app.state.config_store
+        import clonoth_channels
+        kind = body.type.strip().lower()
+        base_url = clonoth_channels.resolve_ref(body.base_url.strip(), cs.root)
+        api_key = clonoth_channels.resolve_ref(body.api_key.strip(), cs.root)
+        if body.channel:  # 未填的字段（如密钥）用该渠道已保存的值
+            saved = _config_call(cs.get_channel_secret, body.channel)
+            kind, base_url, api_key = kind or saved.type, base_url or saved.base_url, api_key or saved.api_key
         try:
-            return _with_registered(cs.update_fallbacks([e.model_dump() for e in body.fallbacks]))
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+            models = await clonoth_model_list.pull_models(kind, base_url, api_key)
+        except clonoth_model_list.ModelListError as e:
+            raise HTTPException(status_code=502, detail=e.message)
+        return {"type": kind, "models": models}
+
+    @app.put("/v1/config/fallbacks/{role}")
+    async def update_fallbacks(role: str, body: FallbacksUpdateIn, request: Request) -> dict[str, Any]:
+        verify_admin_token(request)
+        out = _config_call(app.state.config_store.update_fallbacks, role, body.fallbacks)
+        _log_channel_change(f"fallbacks {role}")
+        return _channels_out(out)
 
     @app.put("/v1/config/model-vision")
     async def set_model_vision(body: ModelVisionIn, request: Request) -> dict[str, Any]:
         verify_admin_token(request)
-        cs: ConfigStore = app.state.config_store
-        try:
-            return _with_registered(cs.set_model_vision(body.model, body.vision))
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+        return _channels_out(_config_call(app.state.config_store.set_model_vision, body.model, body.vision))
 
-    def _check_system_model_slot(slot: str) -> None:
-        from clonoth_runtime import SYSTEM_MODEL_SLOT_NAMES
-        if slot not in SYSTEM_MODEL_SLOT_NAMES:
-            raise HTTPException(status_code=404, detail=f"Unknown system model slot '{slot}'")
-
-    @app.get("/v1/config/system-models/{slot}")
-    async def get_system_model(slot: str, request: Request) -> dict[str, Any]:
+    @app.put("/v1/config/node-models/{node_id}")
+    async def update_node_model(node_id: str, body: ChannelRefUpdateIn, request: Request) -> dict[str, Any]:
         verify_admin_token(request)
-        _check_system_model_slot(slot)
-        return app.state.config_store.get_system_model_public(slot)
-
-    @app.put("/v1/config/system-models/{slot}")
-    async def update_system_model(slot: str, body: SystemModelUpdateIn, request: Request) -> dict[str, Any]:
-        verify_admin_token(request)
-        _check_system_model_slot(slot)
-        return app.state.config_store.update_system_model(
-            slot, provider=body.provider, model=body.model, base_url=body.base_url, api_key=body.api_key,
-        )
+        node = load_node(Path(app.state.state.workspace_root), node_id)
+        if node is None or node.type != "ai":
+            raise HTTPException(status_code=404, detail=f"不是 AI 节点：{node_id}")
+        out = _config_call(app.state.config_store.update_node_model, node_id, channel=body.channel, model=body.model)
+        _log_channel_change(f"node {node_id}")
+        return out
 
     def _mimo_config() -> dict[str, str]:
         """读取 Mimo 语音服务配置。"""
@@ -2615,14 +2563,14 @@ def create_app(
                     _restart_checkpointed += st._checkpoint_branch_task_locked(_art)
                     if _all_restart_src_seq is None and _art.source_inbound_seq:
                         _all_restart_src_seq = _art.source_inbound_seq
-                _pending_path.write_text(json.dumps({
+                atomic_write_json(_pending_path, {
                     "session_id": inp.session_id,
                     "target": "all",
                     "conversation_key": _si.conversation_key if _si else "",
                     "channel": _si.channel if _si else "",
                     "checkpointed_messages": _restart_checkpointed,
                     "ts": _now().isoformat(),
-                }), encoding="utf-8")
+                })
             _all_restart_payload: dict[str, Any] = {"text": "✅ 已触发全量重启，系统即将重启..."}
             if _all_restart_src_seq:
                 _all_restart_payload["source_inbound_seq"] = _all_restart_src_seq
@@ -2863,7 +2811,16 @@ def create_app(
         async def _web_trailing_slash() -> _RR:
             return _RR("./web/")
 
-        app.mount("/web", StaticFiles(directory=str(web_dist), html=True), name="web")
+        class _WebFiles(StaticFiles):
+            """index.html must be revalidated, or browsers keep loading an old bundle after a deploy."""
+
+            async def get_response(self, path: str, scope: Any) -> Any:
+                response = await super().get_response(path, scope)
+                if path in ("", ".", "index.html") or path.endswith(".html"):
+                    response.headers["Cache-Control"] = "no-cache"
+                return response
+
+        app.mount("/web", _WebFiles(directory=str(web_dist), html=True), name="web")
         web_mounted = True
         print(f"[web] 前端地址: http://{_display_host}:{_display_port}/web/", flush=True)
 
@@ -2924,17 +2881,5 @@ def create_app(
     # 路由面的冲突检测才能以完整核心集合为基准，插件无法遮蔽核心端点。
     if getattr(state, "routes_face", None) is not None:
         state.routes_face.attach(app, workspace_root=state.workspace_root)
-
-    # 启动时把 token 写入共享文件供 engine/适配器读取。token 本身不进日志：
-    # stdout 会被 journald 等长期保存，能读日志的人不应顺带拿到管理权限。
-    token = get_admin_token()
-    _token_file = state.workspace_root / "data" / ".admin_token"
-    _token_file.parent.mkdir(parents=True, exist_ok=True)
-    _token_file.write_text(token, encoding="utf-8")
-    try:
-        _token_file.chmod(0o600)
-    except OSError:
-        pass
-    print(f"[admin] 管理 Token 已写入: {_token_file}（不在日志中显示）", flush=True)
 
     return app

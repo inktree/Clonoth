@@ -253,7 +253,7 @@ class TaskRouterMixin:
                         continue
                     try:
                         rec = json.loads(line)
-                        # Rewrite session_id so snip_history and summary write-back
+                        # Rewrite session_id so turn summary write-back
                         # can find the record under the parent session.
                         rec["session_id"] = parent_session_id
                         pf.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -331,9 +331,9 @@ class TaskRouterMixin:
                 return parent_session_id
             # [2026-05-19] Merge branch transcript records into parent transcript.
             # Why: engine writes TaskRecord to branch_xxx.jsonl (keyed by task.session_id),
-            # but turn_summary and snip_history look up records in the parent transcript.
+            # but turn_summary looks up records in the parent transcript.
             # How: append all branch transcript lines to parent transcript file.
-            # Purpose: ensure turn summary write-back and snip_history can find the records.
+            # Purpose: ensure turn summary write-back can find the records.
             self._merge_branch_transcript_locked(parent_session_id, branch_session_id)
         # [Fork/Merge 2026-05-12] finalize 标记写入 task.input。
         # 原因：完成、取消、僵尸回收等路径都可能尝试收束同一个入口分支。
@@ -2014,6 +2014,12 @@ class TaskRouterMixin:
 
         # 失败路径：记录错误、发通知、恢复父 task
         _fail_sid = target_sid_for_conv or caller.session_id
+        if act == "cancelled":
+            # Engine shut down mid-compaction: not a compactor failure, so no
+            # breaker count and no notice; the next turn's check retries.
+            log.info("compact cancelled for session %s; resuming caller", _fail_sid)
+            self._resume_compact_parent_locked(caller, parent_ctx_ref, success=False)
+            return
         _fail_act = act or "unknown"
         log.warning(
             "compact failed for session %s: compactor returned action=%s",
@@ -2086,7 +2092,7 @@ class TaskRouterMixin:
             to_remove.extend(seg)
 
         # P6.5 Metadata Preservation: 收集被压缩掉的消息所属的 source_task_id，
-        # 存入 summary 消息的 meta 中。L2 snip_history 据此判断哪些 task 已被
+        # 存入 summary 消息的 meta 中。据此判断哪些 task 已被
         # LLM 压缩过，避免因 ID 丢失而反复 fall through 到 LLM compact。
         # [2026-04-26] 累积继承：旧 compact_summary 被再次压缩时，
         # 继承其 meta.compressed_task_ids，防止历史 ID 丢失。
@@ -2156,11 +2162,16 @@ class TaskRouterMixin:
             # [2026-05-17] Why: callers treat after==before as an unsuccessful
             # compact, so persisting a same-length replacement can mutate durable
             # history while the engine still believes compact failed. How: return
-            # counts without replace_all unless the new message list is shorter.
+            # counts without writing unless the new message list is shorter.
             # Purpose: avoid no-op rewrites and prevent compact retry loops.
             return result
 
-        store.replace_all(target_session_id, new_messages)
+        # Rewrite by id in one atomic replace: rows the engine appended after the
+        # load above are not in removed_ids and survive.
+        removed_ids = {m.id for m in msgs} - {m.id for m in to_keep}
+        if not store.compact_rows(target_session_id, removed_ids, [summary_msg]):
+            log.warning("conv_store compact: write-back gave up for %s (file kept changing)", target_session_id)
+            return {**result, "after": before}
         # Clear stale _session_context_usage entries for target_session_id and its branches
         for usage_key in list(self._session_context_usage):
             usage_session_id, _ = usage_key
@@ -2272,16 +2283,20 @@ class TaskRouterMixin:
             if base_last_id:
                 idx = next((i for i, message in enumerate(branch_msgs) if message.id == base_last_id), None)
             if idx is not None:
-                branch_tail = branch_msgs[idx + 1:]
+                prefix_len = idx + 1
             elif len(branch_msgs) >= base_count:
-                branch_tail = branch_msgs[base_count:]
+                prefix_len = base_count
             else:
                 log.warning(
                     "compact branch sync skipped for %s: anchor %s missing and base_count=%d exceeds len=%d",
                     branch, base_last_id, base_count, len(branch_msgs),
                 )
                 return
-            store.replace_all(branch, list(new_messages) + branch_tail)
+            branch_tail = branch_msgs[prefix_len:]
+            removed_ids = {m.id for m in branch_msgs[:prefix_len]}
+            if not store.compact_rows(branch, removed_ids, list(new_messages)):
+                log.warning("compact branch sync skipped for %s: no rows rewritten", branch)
+                return
             for task in tasks:
                 task.input["base_count"] = len(new_messages)
                 task.input["base_last_id"] = new_messages[-1].id
@@ -2316,7 +2331,10 @@ class TaskRouterMixin:
             if before <= keep_recent + 1:
                 return
             child_keep = child_msgs[-keep_recent:] if keep_recent > 0 else []
-            store.replace_all(child, [self._clone_compact_summary_message(summary_msg)] + child_keep)
+            removed_ids = {m.id for m in child_msgs[:before - len(child_keep)]}
+            if not store.compact_rows(child, removed_ids, [self._clone_compact_summary_message(summary_msg)]):
+                log.warning("compact child sync skipped for %s: no rows rewritten", child)
+                return
             log.info(
                 "compact child sync: %s %d → %d",
                 child,
@@ -2363,7 +2381,7 @@ class TaskRouterMixin:
 
         write_task_record 是 append 模式（追加到 JSONL），所以回写 summary 时
         会追加一条新记录。同一 task_id 出现多次时，后者覆盖前者——
-        snip_history 遍历全部 records 取最后一条有 summary 的。
+        读取方遍历全部 records 取最后一条有 summary 的。
         """
         act = str((task.result or {}).get("action") or "").strip()
         _ts_route_sid = str(task.input.get("_target_session_id") or task.session_id or "").strip()

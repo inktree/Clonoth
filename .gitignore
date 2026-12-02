@@ -62,12 +62,10 @@ secret_skills/
 .DS_Store
 Thumbs.db
 
-# Test-only content is kept out of the cleaned original repository
-tests/
-test_*.py
-**/__tests__/
-*.test.*
-*.spec.*
+# Test results (tests and fixtures live in tests/); ad-hoc test scripts at the repo root
+test-results/
+/test_*.py
+
 tools/
 
 /TEMP/
@@ -75,6 +73,8 @@ tools/
 
 # QQ adapter: site-specific files that must stay local (templates: *.example.*)
 config/qq_user_profiles.yaml
+# 知识注入关键词别名（含社区叫法）；入库的是 config/knowledge_aliases.example.yaml
+config/knowledge_aliases.yaml
 config/qq_custom_faces.txt
 config/qq_custom_faces.json
 config/nodes/_persona.md

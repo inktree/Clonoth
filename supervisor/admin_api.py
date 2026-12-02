@@ -12,6 +12,8 @@ from fastapi import APIRouter, Depends, HTTPException, Body, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from clonoth_fs import atomic_write_text, remove_file
+
 class RawContent(BaseModel):
     content: str
 
@@ -112,11 +114,6 @@ def create_admin_router(workspace_root: Path) -> APIRouter:
         if not p.exists():
             raise HTTPException(status_code=404, detail="File not found")
         return {"content": p.read_text(encoding="utf-8")}
-
-    def _write_text(p: Path, content: str) -> dict[str, Any]:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8")
-        return {"ok": True}
 
     def _extract_tool_spec_ast(py_path: Path) -> tuple[dict[str, Any] | None, float | None]:
         try:
@@ -229,14 +226,16 @@ def create_admin_router(workspace_root: Path) -> APIRouter:
     @router.put("/nodes/{node_id}/raw")
     def update_node_raw(node_id: str, payload: RawContent) -> dict[str, Any]:
         p = _resolve_node_path(node_id)
-        return _write_text(p, payload.content)
+        atomic_write_text(p, payload.content)
+        return {"ok": True}
 
     @router.post("/nodes")
     def create_node(payload: NodeCreate) -> dict[str, Any]:
         p = _safe_path(workspace_root / "config" / "nodes", payload.id, ".yaml")
         if p.exists():
             raise HTTPException(status_code=409, detail="Node already exists")
-        return _write_text(p, payload.content)
+        atomic_write_text(p, payload.content)
+        return {"ok": True}
 
     @router.delete("/nodes/{node_id}")
     def delete_node(node_id: str) -> dict[str, Any]:
@@ -249,8 +248,7 @@ def create_admin_router(workspace_root: Path) -> APIRouter:
                 detail="node is declared by a plugin; manage it via the owning plugin",
             )
         p = _safe_path(workspace_root / "config" / "nodes", node_id, ".yaml")
-        if p.exists():
-            p.unlink()
+        remove_file(p)
         return {"ok": True}
 
     # ----- Runtime config -----
@@ -263,7 +261,8 @@ def create_admin_router(workspace_root: Path) -> APIRouter:
     @router.put("/config/raw")
     def update_config_raw(payload: RawContent) -> dict[str, Any]:
         p = workspace_root / "data" / "config.yaml"
-        return _write_text(p, payload.content)
+        atomic_write_text(p, payload.content)
+        return {"ok": True}
 
     # ----- Runtime -----
     @router.get("/runtime/raw")
@@ -274,7 +273,8 @@ def create_admin_router(workspace_root: Path) -> APIRouter:
     @router.put("/runtime/raw")
     def update_runtime(payload: RawContent) -> dict[str, Any]:
         p = workspace_root / "config" / "runtime.yaml"
-        return _write_text(p, payload.content)
+        atomic_write_text(p, payload.content)
+        return {"ok": True}
 
     # ----- Policy -----
     @router.get("/policy/raw")
@@ -287,7 +287,8 @@ def create_admin_router(workspace_root: Path) -> APIRouter:
     @router.put("/policy/raw")
     def update_policy(payload: RawContent) -> dict[str, Any]:
         p = workspace_root / "data" / "policy.yaml"
-        return _write_text(p, payload.content)
+        atomic_write_text(p, payload.content)
+        return {"ok": True}
 
     # ----- Schedules -----
     @router.get("/schedules/raw")
@@ -300,7 +301,8 @@ def create_admin_router(workspace_root: Path) -> APIRouter:
     @router.put("/schedules/raw")
     def update_schedules(payload: RawContent) -> dict[str, Any]:
         p = workspace_root / "data" / "schedules.yaml"
-        return _write_text(p, payload.content)
+        atomic_write_text(p, payload.content)
+        return {"ok": True}
 
     # ----- Tools (external scripts) -----
     @router.get("/tools")
@@ -334,20 +336,21 @@ def create_admin_router(workspace_root: Path) -> APIRouter:
     @router.put("/tools/{name}/raw")
     def update_tool_raw(name: str, payload: RawContent) -> dict[str, Any]:
         p = _safe_path(workspace_root / "tools", name, ".py")
-        return _write_text(p, payload.content)
+        atomic_write_text(p, payload.content)
+        return {"ok": True}
 
     @router.post("/tools")
     def create_tool(payload: NodeCreate) -> dict[str, Any]:
         p = _safe_path(workspace_root / "tools", payload.id, ".py")
         if p.exists():
             raise HTTPException(status_code=409, detail="Tool already exists")
-        return _write_text(p, payload.content)
+        atomic_write_text(p, payload.content)
+        return {"ok": True}
 
     @router.delete("/tools/{name}")
     def delete_tool(name: str) -> dict[str, Any]:
         p = _safe_path(workspace_root / "tools", name, ".py")
-        if p.exists():
-            p.unlink()
+        remove_file(p)
         return {"ok": True}
 
     # ----- MCP Clients -----
