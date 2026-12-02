@@ -4,17 +4,13 @@ Route handlers live in supervisor/routes/*; this module only wires them together
 """
 from __future__ import annotations
 
-from clonoth_fs import atomic_write_text
-
 import logging
 import os
 from pathlib import Path
 
 from fastapi import FastAPI
 
-from clonoth_runtime import load_runtime_config
-
-from .auth import get_admin_token, init_web_auth, install as install_auth
+from .auth import init_web_auth, install as install_auth
 from .config_audit import ConfigAuditMiddleware
 from .config_store import ConfigStore
 from .panel_auth import PanelAuth
@@ -97,12 +93,5 @@ def create_app(
     # 路由面的冲突检测才能以完整核心集合为基准，插件无法遮蔽核心端点。
     if getattr(state, "routes_face", None) is not None:
         state.routes_face.attach(app, workspace_root=state.workspace_root)
-
-    # 启动时把 token 写入共享文件供 engine/适配器读取。token 本身不进日志：
-    # stdout 会被 journald 等长期保存，能读日志的人不应顺带拿到管理权限。
-    token = get_admin_token()
-    _token_file = state.workspace_root / "data" / ".admin_token"
-    atomic_write_text(_token_file, token, mode=0o600)
-    print(f"[admin] 管理 Token 已写入: {_token_file}（不在日志中显示）", flush=True)
 
     return app

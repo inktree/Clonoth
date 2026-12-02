@@ -1,4 +1,4 @@
-"""/v1/config/channels*、main-model、fallbacks、model-vision、node-models：渠道与模型路由配置（data/config.yaml）。"""
+"""/v1/config/channels*、main-model、fallbacks/{role}、model-vision、node-models：渠道与模型路由配置（data/config.yaml）。"""
 from __future__ import annotations
 
 from pathlib import Path

@@ -251,7 +251,8 @@ def main() -> None:
     # When CLONOTH_ADMIN_TOKEN is unset, get_admin_token() creates a new token for
     # each Supervisor process. Workers used to start first and read the previous
     # process's token from data/.admin_token, so every protected request returned
-    # 401 until the workers were restarted again.
+    # 401 until the workers were restarted again. The token itself never goes
+    # to the log: journald keeps stdout, and log readers must not get admin rights.
     from .auth import get_admin_token
     _admin_token_file = data_dir / ".admin_token"
     atomic_write_text(_admin_token_file, get_admin_token(), mode=0o600)

@@ -3,8 +3,8 @@
 import { useEffect, useState } from 'react';
 
 import type { ChannelPublic, ChannelRef } from '../../../api/supervisorClient';
-import { useSettingsStore } from '../../../store/settingsStore';
 import { useUnsavedChanges } from '../../../hooks/useUnsavedChanges';
+import { useSettingsStore } from '../../../store/settingsStore';
 import { errorText, notify } from '../../../store/toastStore';
 import { Button } from '../../common';
 import { ChannelTestButton } from './ChannelTestButton';

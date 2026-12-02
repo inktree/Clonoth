@@ -1,8 +1,6 @@
 """/v1/admin/config/*：节点、config.yaml、runtime、policy、schedules 与外部工具脚本的原文读写。"""
 from __future__ import annotations
 
-from clonoth_fs import atomic_write_text, remove_file
-
 import ast
 from pathlib import Path
 from typing import Any
@@ -10,6 +8,8 @@ from typing import Any
 import yaml
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+
+from clonoth_fs import atomic_write_text, remove_file
 
 from ._deps import get_workspace_root
 
@@ -22,10 +22,6 @@ class RawContent(BaseModel):
 
 class NodeCreate(BaseModel):
     id: str
-    content: str
-
-
-class FragmentCreate(BaseModel):
     content: str
 
 
@@ -51,11 +47,6 @@ def _read_text(p: Path) -> dict[str, str]:
     if not p.exists():
         raise HTTPException(status_code=404, detail="File not found")
     return {"content": p.read_text(encoding="utf-8")}
-
-
-def _write_text(p: Path, content: str) -> dict[str, Any]:
-    atomic_write_text(p, content)
-    return {"ok": True}
 
 
 def _extract_tool_spec_ast(py_path: Path) -> tuple[dict[str, Any] | None, float | None]:
@@ -96,6 +87,8 @@ def _node_row(nid: str, data: dict[str, Any], source: str) -> dict[str, Any]:
         "skills": data.get("skills", {}),
         "description": data.get("description", ""),
         "delegate_targets": list(data.get("delegate_targets") or []),
+        # 绑定的提示词预设（缺省 = 同 id）；换绑走 PUT /v1/admin/config/nodes/{id}/preset。
+        "preset": str(data.get("preset") or nid) if str(data.get("type") or "ai") == "ai" else "",
         "source": source,
     }
 
@@ -170,7 +163,8 @@ def update_node_raw(
     workspace_root: Path = Depends(get_workspace_root),
 ) -> dict[str, Any]:
     p = _resolve_node_path(workspace_root, node_id)
-    return _write_text(p, payload.content)
+    atomic_write_text(p, payload.content)
+    return {"ok": True}
 
 
 @router.post("/nodes")
@@ -181,7 +175,8 @@ def create_node(
     p = _safe_path(workspace_root / "config" / "nodes", payload.id, ".yaml")
     if p.exists():
         raise HTTPException(status_code=409, detail="Node already exists")
-    return _write_text(p, payload.content)
+    atomic_write_text(p, payload.content)
+    return {"ok": True}
 
 
 @router.delete("/nodes/{node_id}")
@@ -195,8 +190,7 @@ def delete_node(node_id: str, workspace_root: Path = Depends(get_workspace_root)
             detail="node is declared by a plugin; manage it via the owning plugin",
         )
     p = _safe_path(workspace_root / "config" / "nodes", node_id, ".yaml")
-    if p.exists():
-        remove_file(p)
+    remove_file(p)
     return {"ok": True}
 
 # ----- Runtime config -----
@@ -213,7 +207,8 @@ def update_config_raw(
     workspace_root: Path = Depends(get_workspace_root),
 ) -> dict[str, Any]:
     p = workspace_root / "data" / "config.yaml"
-    return _write_text(p, payload.content)
+    atomic_write_text(p, payload.content)
+    return {"ok": True}
 
 # ----- Runtime -----
 @router.get("/runtime/raw")
@@ -228,7 +223,8 @@ def update_runtime(
     workspace_root: Path = Depends(get_workspace_root),
 ) -> dict[str, Any]:
     p = workspace_root / "config" / "runtime.yaml"
-    return _write_text(p, payload.content)
+    atomic_write_text(p, payload.content)
+    return {"ok": True}
 
 # ----- Policy -----
 @router.get("/policy/raw")
@@ -245,7 +241,8 @@ def update_policy(
     workspace_root: Path = Depends(get_workspace_root),
 ) -> dict[str, Any]:
     p = workspace_root / "data" / "policy.yaml"
-    return _write_text(p, payload.content)
+    atomic_write_text(p, payload.content)
+    return {"ok": True}
 
 # ----- Schedules -----
 @router.get("/schedules/raw")
@@ -262,7 +259,8 @@ def update_schedules(
     workspace_root: Path = Depends(get_workspace_root),
 ) -> dict[str, Any]:
     p = workspace_root / "data" / "schedules.yaml"
-    return _write_text(p, payload.content)
+    atomic_write_text(p, payload.content)
+    return {"ok": True}
 
 # ----- Tools (external scripts) -----
 @router.get("/tools")
@@ -302,7 +300,8 @@ def update_tool_raw(
     workspace_root: Path = Depends(get_workspace_root),
 ) -> dict[str, Any]:
     p = _safe_path(workspace_root / "tools", name, ".py")
-    return _write_text(p, payload.content)
+    atomic_write_text(p, payload.content)
+    return {"ok": True}
 
 
 @router.post("/tools")
@@ -313,14 +312,14 @@ def create_tool(
     p = _safe_path(workspace_root / "tools", payload.id, ".py")
     if p.exists():
         raise HTTPException(status_code=409, detail="Tool already exists")
-    return _write_text(p, payload.content)
+    atomic_write_text(p, payload.content)
+    return {"ok": True}
 
 
 @router.delete("/tools/{name}")
 def delete_tool(name: str, workspace_root: Path = Depends(get_workspace_root)) -> dict[str, Any]:
     p = _safe_path(workspace_root / "tools", name, ".py")
-    if p.exists():
-        remove_file(p)
+    remove_file(p)
     return {"ok": True}
 
 # ----- MCP Clients -----
