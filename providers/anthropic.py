@@ -21,6 +21,7 @@ from typing import Any, Callable, Awaitable
 import httpx
 
 from .base import BaseProvider, ProviderResponse, ToolCall, sanitize_tool_call_id
+from .http_meta import http_failure, transport_failure
 
 log = logging.getLogger(__name__)
 
@@ -516,7 +517,6 @@ class AnthropicProvider(BaseProvider):
 
         if _thinking:
             payload["thinking"] = _thinking
-        self._last_payload = payload
         return payload
 
     # ===================================================================
@@ -541,7 +541,7 @@ class AnthropicProvider(BaseProvider):
             )
         except Exception as exc:
             log.error("Anthropic request failed: %s", exc)
-            return ProviderResponse(ok=False, error=str(exc), status_code=0)
+            return transport_failure(exc)
 
         if resp.status_code != 200:
             return self._error_response(resp)
@@ -618,7 +618,7 @@ class AnthropicProvider(BaseProvider):
                 if resp.status_code != 200:
                     # Read error body
                     body = await resp.aread()
-                    return self._error_from_body(resp.status_code, body)
+                    return self._error_from_body(resp, body)
 
                 # Parse SSE lines
                 # Anthropic sends: "event: <type>\ndata: <json>\n\n"
@@ -770,13 +770,11 @@ class AnthropicProvider(BaseProvider):
                         err = data.get("error", {})
                         err_msg = err.get("message", str(data))
                         log.error("Anthropic stream error event: %s", err_msg)
-                        return ProviderResponse(
-                            ok=False, error=err_msg, status_code=resp.status_code,
-                        )
+                        return http_failure(resp, err_msg)
 
         except Exception as exc:
             log.error("Anthropic stream failed: %s", exc)
-            return ProviderResponse(ok=False, error=str(exc), status_code=0)
+            return transport_failure(exc)
 
         # Build final usage combining message_start and message_delta
         merged_raw_usage = dict(input_usage)
@@ -816,11 +814,11 @@ class AnthropicProvider(BaseProvider):
         except Exception:
             msg = resp.text[:500]
         log.error("Anthropic API error %d: %s", resp.status_code, msg)
-        self._dump_error_payload(resp.status_code, msg)
-        return ProviderResponse(ok=False, error=msg, status_code=resp.status_code)
+        return http_failure(resp, msg)
 
-    def _error_from_body(self, status_code: int, body: bytes) -> ProviderResponse:
+    def _error_from_body(self, resp: httpx.Response, body: bytes) -> ProviderResponse:
         """Parse an error from raw response body bytes."""
+        status_code = resp.status_code
         try:
             data = json.loads(body)
             err = data.get("error", {})
@@ -830,38 +828,4 @@ class AnthropicProvider(BaseProvider):
         except Exception:
             msg = body.decode("utf-8", errors="replace")[:500]
         log.error("Anthropic API error %d: %s", status_code, msg)
-        self._dump_error_payload(status_code, msg)
-        return ProviderResponse(ok=False, error=msg, status_code=status_code)
-
-    def _dump_error_payload(self, status_code: int, error_msg: str) -> None:
-        """Dump the last request payload on error for forensic analysis."""
-        payload = getattr(self, '_last_payload', None)
-        if not payload:
-            return
-        try:
-            from pathlib import Path
-            from datetime import datetime, timezone
-            snap_dir = Path('data/llm_error_snapshots')
-            snap_dir.mkdir(parents=True, exist_ok=True)
-            ts = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')
-            filename = f'{ts}_anthropic_actual_payload.json'
-            snap = {
-                'timestamp': datetime.now(timezone.utc).isoformat(),
-                'provider': 'AnthropicProvider',
-                'model': self.model,
-                'status_code': status_code,
-                'error': error_msg[:500],
-                'message_count': len(payload.get('messages', [])),
-                'messages': payload.get('messages', []),
-            }
-            with open(snap_dir / filename, 'w', encoding='utf-8') as f:
-                json.dump(snap, f, ensure_ascii=False, indent=2, default=str)
-            # Keep only newest 10 actual payload dumps
-            existing = sorted(snap_dir.glob('*_actual_payload.json'), key=lambda p: p.stat().st_mtime)
-            for old in existing[:-10]:
-                old.unlink(missing_ok=True)
-            log.info('dumped error payload: %s (%d messages)', filename, snap['message_count'])
-        except Exception as exc:
-            log.warning('failed to dump error payload: %s', exc)
-        finally:
-            self._last_payload = None
+        return http_failure(resp, msg, body=body)

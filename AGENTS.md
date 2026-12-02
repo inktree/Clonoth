@@ -33,17 +33,17 @@ Production deployments use PM2. The main process is `clonoth_runtime.py` (spawns
 ## Testing
 
 ```bash
-# Run all tests
-pytest
+# Backend tests; results in test-results/check-<timestamp>/ (latest 5 kept)
+python scripts/check.py
 
-# Run a specific test
-pytest tests/test_hooks.py -v
+# Run specific tests
+python scripts/check.py --suite backend tests/test_hooks.py
 
 # Syntax-check a file before committing
 python3.11 -c "import py_compile; py_compile.compile('path/to/file.py', doraise=True)"
 ```
 
-Always run `py_compile` on modified files before committing.
+Always run `py_compile` on modified files before committing. Tests must stay offline: `tests/conftest.py` blocks non-loopback connections and service ports (8765, 18080) in the test process and its Python subprocesses; tests that truly need the network are marked `@pytest.mark.allow_network` and only run with `CLONOTH_TEST_NETWORK=1`. Dev dependencies: `requirements-dev.txt`.
 
 ## Code Style
 
@@ -71,7 +71,7 @@ Inbound message → Supervisor creates Task → Engine executes Node → Tool ca
 
 - Regular nodes: One-shot execution per task.
 - Persistent nodes (`persistent: true` in YAML): Long-lived agents with accumulating context, own memory namespace, and compression support.
-- System nodes (compaction, summarization, memory extraction): declared by their owning built-in plugins via PLUGIN_META.nodes; declaration files live in `engine/builtin/nodes/`. `engine/system_nodes/` remains only as a legacy fallback directory.
+- System nodes (compaction, summarization, memory extraction): declared by their owning built-in plugins via PLUGIN_META.nodes; declaration files live in `engine/builtin/nodes/`.
 
 ### Dispatch Modes
 

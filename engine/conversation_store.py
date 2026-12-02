@@ -9,10 +9,11 @@ See: data/session_conversation_store_design.md
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from clonoth_fs import atomic_write_text, commit_temp, discard_temp, open_temp
 
 
 # ---------------------------------------------------------------------------
@@ -249,44 +250,133 @@ class ConversationStore:
         self._cache.pop(session_id, None)
 
     def replace_all(self, session_id: str, messages: list[Message]) -> None:
-        """原子替换 session 的全部消息。
+        """Replace the whole session file with ``messages`` in one atomic write.
 
-        Step 2（2026-04-16）修复 compact：主节点/child session 切到 ConversationStore
-        后，压缩需要用 summary 消息替换旧消息，而不是追加。此方法以 delete + append_batch
-        实现。不是真正的文件级 atomic，但 compact 结果写入失败时下次还能重试。
+        For full rewrites (retry truncation, update_message). Rows appended by
+        another process after the caller loaded are lost; compaction uses
+        compact_rows, which keeps them.
         """
-        self.delete(session_id)
-        if messages:
-            self.append_batch(session_id, messages)
+        path = self._data_dir / f"{session_id}.jsonl"
+        atomic_write_text(path, "".join(
+            json.dumps(m.to_dict(), ensure_ascii=False) + "\n" for m in messages if not m.ephemeral
+        ))
+        self._cache.pop(session_id, None)
+
+    def _rewrite_rows(self, session_id: str, make_transform) -> int:
+        """Atomically rewrite a session file row by row; the one in-place edit path.
+
+        ``make_transform()`` returns a fresh ``transform(row) -> (new_row, changes)``
+        for every pass: ``None`` drops the row, a list writes several rows in its
+        place, returning ``row`` itself copies it byte for byte. Only counted
+        changes make the rewrite happen; an uncounted edit (``changes == 0``)
+        is written only alongside counted ones. The file goes through a
+        clonoth_fs temp file and replace. Other writers only append (another
+        process may add a line meanwhile), so the rewrite is redone when the
+        file grew while it was being copied, and given up (returns 0) after five
+        tries. Returns the number of changes.
+        """
+        path = self._data_dir / f"{session_id}.jsonl"
+        if not path.is_file():
+            return 0
+        for _ in range(5):
+            size = path.stat().st_size
+            changes = 0
+            transform = make_transform()
+            dst, tmp = open_temp(path)
+            committed = False
+            try:
+                with open(path, "rb") as src:
+                    for raw in src:
+                        line = raw.decode("utf-8", errors="replace")
+                        if line.strip():
+                            try:
+                                row = json.loads(line)
+                            except json.JSONDecodeError:
+                                row = None
+                            if isinstance(row, dict):
+                                new_row, n = transform(row)
+                                changes += n
+                                if new_row is not row:
+                                    rows = [] if new_row is None else new_row if isinstance(new_row, list) else [new_row]
+                                    raw = "".join(
+                                        json.dumps(r, ensure_ascii=False) + "\n" for r in rows
+                                    ).encode("utf-8")
+                        dst.write(raw)
+                if not changes:
+                    return 0
+                if path.stat().st_size == size:
+                    commit_temp(dst, tmp, path)
+                    committed = True
+            finally:
+                if not committed:
+                    discard_temp(dst, tmp)
+            if committed:
+                break
+        else:
+            return 0
+        self.invalidate_cache(session_id)
+        return changes
 
     def remove_messages(self, session_id: str, message_ids: set[str] | list[str]) -> int:
         """Atomically remove targeted rows without truncating a large session's head."""
         ids = set(message_ids)
-        path = self._data_dir / f"{session_id}.jsonl"
-        if not ids or not path.is_file():
+        if not ids:
             return 0
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        removed = 0
-        try:
-            with open(path, "r", encoding="utf-8") as src, open(tmp, "w", encoding="utf-8") as dst:
-                for line in src:
-                    if line.strip():
-                        try:
-                            row = json.loads(line)
-                        except json.JSONDecodeError:
-                            row = None
-                        if isinstance(row, dict) and row.get("id") in ids:
-                            removed += 1
-                            continue
-                    dst.write(line)
-            if removed:
-                os.replace(tmp, path)
-        finally:
-            if tmp.exists():
-                tmp.unlink()
-        if removed:
-            self.invalidate_cache(session_id)
-        return removed
+
+        def drop(row: dict) -> tuple[Any, int]:
+            return (None, 1) if row.get("id") in ids else (row, 0)
+
+        return self._rewrite_rows(session_id, lambda: drop)
+
+    def compact_rows(self, session_id: str, removed_ids: set[str], inserted: list[Message]) -> int:
+        """Replace the compacted head of the file with ``inserted``.
+
+        Compaction write-back. ``removed_ids`` is a prefix of what the caller
+        loaded; ``inserted`` takes the slot of the first of them. Rows before
+        that slot are dropped too: they exist only when the file was larger
+        than ``_MAX_LOAD_FILE_BYTES``, so ``load`` never returned them and the
+        summary already stands in for everything older. Rows appended after
+        the caller loaded the history are not in ``removed_ids`` and stay.
+        With no ``removed_ids`` (an empty branch prefix) ``inserted`` goes
+        before the first row. The file is streamed row by row, never read
+        whole. Returns the number of changed rows; 0 means nothing was written
+        (no row matched, or the file kept growing during the rewrite).
+        """
+        ids = set(removed_ids)
+        new_rows = [m.to_dict() for m in inserted if not m.ephemeral]
+        if not ids and not new_rows:
+            return 0
+
+        def make_transform():
+            placed = False
+
+            def transform(row: dict) -> tuple[Any, int]:
+                nonlocal placed
+                if not ids and not placed:
+                    placed = True
+                    return [*new_rows, row], 1
+                if row.get("id") not in ids:
+                    # Unloaded head of an oversized file: older than the summary.
+                    # Uncounted, so no matching row means no rewrite at all.
+                    return (row, 0) if placed or not ids else (None, 0)
+                if placed:
+                    return None, 1
+                placed = True
+                return new_rows, 1
+
+            return transform
+
+        return self._rewrite_rows(session_id, make_transform)
+
+    def strip_thought_signatures(self, session_id: str) -> int:
+        """Remove thought signatures from the stored history (text and tool calls stay).
+
+        Used after a provider rejected a signature, so later turns do not replay it.
+        Returns the number of signatures removed.
+        """
+        from engine.inference.thought_signatures import strip_message
+
+        return self._rewrite_rows(session_id, lambda: strip_message)
 
     def update_message(self, session_id: str, msg_id: str, new_data: dict) -> bool:
         """按 id 替换 session 中的一条消息。

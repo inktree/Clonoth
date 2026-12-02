@@ -1,7 +1,6 @@
 // [2026-05-16] Real Supervisor API client — zero mock.
 import type { NodeDef, SupervisorEvent } from '../types';
-
-const API = '/v1';
+import { API, LONG_TIMEOUT_MS, fetchWithDeadline, type DeadlineInit } from './core';
 
 export type UsageRange = 'today' | '7d' | '30d' | 'all';
 
@@ -136,18 +135,18 @@ export async function updateModelPricing(
  * Low-level fetch with auto-injected auth and API prefix.
  * Does NOT throw on !ok — callers decide how to handle errors.
  */
-function _fetch(path: string, init?: RequestInit): Promise<Response> {
+function _fetch(path: string, init?: DeadlineInit): Promise<Response> {
   const token = getStoredAdminToken();
   if (token) {
     const merged = { ...init };
     merged.headers = { ...authHeaders(token), ...(merged.headers || {}) };
     init = merged;
   }
-  return fetch(`${API}${path}`, init);
+  return fetchWithDeadline(`${API}${path}`, init);
 }
 
 /** Authenticated fetch that throws on non-ok responses. */
-async function apiFetch(path: string, init?: RequestInit): Promise<Response> {
+async function apiFetch(path: string, init?: DeadlineInit): Promise<Response> {
   const resp = await _fetch(path, init);
   if (!resp.ok) {
     let detail = '';
@@ -225,7 +224,7 @@ export async function uploadAttachment(
   form.append('file', file);
   const resp = await _fetch(
     `/attachments/upload?conversation_key=${encodeURIComponent(conversationKey)}`,
-    { method: 'POST', body: form },
+    { method: 'POST', body: form, timeoutMs: LONG_TIMEOUT_MS },
   );
   if (!resp.ok) {
     let detail = '';
@@ -238,7 +237,7 @@ export async function uploadAttachment(
 export async function transcribeAudio(file: File | Blob, filename = 'recording.webm'): Promise<{ text: string; raw?: unknown }> {
   const form = new FormData();
   form.append('file', file, filename);
-  const resp = await fetch(`${API}/audio/transcribe`, { method: 'POST', headers: authHeaders(), body: form });
+  const resp = await fetchWithDeadline(`${API}/audio/transcribe`, { method: 'POST', headers: authHeaders(), body: form, timeoutMs: LONG_TIMEOUT_MS });
   if (!resp.ok) {
     let detail = '';
     try { const j = await resp.json(); detail = j.detail || ''; } catch { /* ignore */ }
@@ -257,6 +256,7 @@ export async function synthesizeSpeech(params: {
   response_format?: string;
 }): Promise<{ ok: boolean; attachment: UploadedAttachment; attachments: UploadedAttachment[] }> {
   const resp = await apiFetch('/audio/synthesize', {
+    timeoutMs: LONG_TIMEOUT_MS,
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
@@ -420,7 +420,8 @@ export interface HealthState {
 }
 
 export async function checkHealth(): Promise<HealthState> {
-  const resp = await apiFetch('/health');
+  // 健康检查每 10 秒轮询一次：上限短于轮询间隔，避免慢响应叠出并发请求。
+  const resp = await apiFetch('/health', { timeoutMs: 8_000 });
   return resp.json();
 }
 
@@ -471,7 +472,9 @@ export interface ActiveTask {
 export interface AdminNode extends NodeDef {
   tool_access?: unknown;
   skills?: unknown;
-  source?: 'system' | 'user';
+  /** plugin：由内置/第三方插件声明（PLUGIN_META.nodes），plugin 为声明者；user：config/nodes/ 下的文件。 */
+  source?: 'plugin' | 'user';
+  plugin?: string;
 }
 
 export interface AdminTool {
@@ -582,7 +585,7 @@ export interface AuthStatus {
 
 export async function getAuthStatus(): Promise<AuthStatus> {
   try {
-    const resp = await fetch(`${API}/admin/auth/status`);
+    const resp = await fetchWithDeadline(`${API}/admin/auth/status`);
     if (!resp.ok) return { mode: 'token', setup_completed: false, jwt_available: false };
     return resp.json();
   } catch {
@@ -592,7 +595,7 @@ export async function getAuthStatus(): Promise<AuthStatus> {
 
 export async function checkAdminAuth(token: string): Promise<boolean> {
   try {
-    const resp = await fetch(`${API}/admin/auth/check`, { headers: authHeaders(token) });
+    const resp = await fetchWithDeadline(`${API}/admin/auth/check`, { headers: authHeaders(token) });
     return resp.ok;
   } catch {
     return false;
@@ -603,7 +606,7 @@ export async function loginWithCredentials(
   username: string, password: string,
 ): Promise<{ ok: boolean; token?: string; error?: string }> {
   try {
-    const resp = await fetch(`${API}/admin/auth/login`, {
+    const resp = await fetchWithDeadline(`${API}/admin/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, password }),
@@ -623,7 +626,7 @@ export async function setupAuth(
   username: string, password: string,
 ): Promise<{ ok: boolean; token?: string; error?: string }> {
   try {
-    const resp = await fetch(`${API}/admin/auth/setup`, {
+    const resp = await fetchWithDeadline(`${API}/admin/auth/setup`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, password }),
@@ -654,49 +657,52 @@ export function updateConfigRaw(token: string, yaml: string): Promise<any> {
   return writeRawConfig('/admin/config/config/raw', token, yaml);
 }
 
-// ── Multi-provider config ──
+// ── Channels (data/config.yaml channels / fallbacks / node_models) ──
 
-export interface ProviderConfigPublic {
+export interface ChannelPublic {
+  id: string;
+  name: string;
+  type: string;
   base_url: string;
+  base_url_resolved: string;
   model: string;
   api_key_present: boolean;
   api_key_redacted: string;
   vision: boolean;
+  /** Non-empty when the address format does not fit the chosen type. */
+  type_hint: string;
+  /** main / vision / compact / summary / memory / image / image_gpt / fallback / other */
+  role: string;
+  /** false = the role is switched off (settings kept). */
+  enabled: boolean;
 }
 
-export interface FallbackEntryPublic {
-  provider: string;
+export interface ChannelRef {
+  channel: string;
   model: string;
-  base_url: string;
-  api_key_present: boolean;
-  api_key_redacted: string;
-  vision: boolean;
 }
 
-export interface FallbackEntryUpdate {
-  provider: string;
-  model: string;
-  base_url: string;
-  api_key: string;
-  clear_api_key?: boolean;
-  source_index: number | null;
-}
-
-export interface ProvidersResponse {
-  active_provider: string;
-  providers: Record<string, ProviderConfigPublic>;
-  fallbacks: FallbackEntryPublic[];
+export interface ChannelsResponse {
+  channels: ChannelPublic[];
+  /** Role (main / image / image_gpt) -> its fallback channel ids in order. */
+  fallbacks: Record<string, string[]>;
+  /** Role channel id -> label. */
+  roles: Record<string, string>;
+  node_models: Record<string, ChannelRef>;
   model_capabilities: Record<string, { vision?: boolean }>;
   registered: string[];
 }
 
-export interface SystemModelPublic {
-  slot: string;
-  provider: string;
-  model: string;
-  base_url: string;
-  api_key_present: boolean;
-  api_key_redacted: string;
+export interface ChannelUpdate {
+  name?: string;
+  type?: string;
+  base_url?: string;
+  api_key?: string;
+  model?: string;
+  enabled?: boolean;
+  clear_api_key?: boolean;
+  /** For a new channel without a key: copy the key of this channel. */
+  copy_key_from?: string;
 }
 
 export interface MimoAudioConfigPublic {
@@ -742,77 +748,70 @@ export async function updateMimoAudioConfig(token: string, data: MimoAudioConfig
   return resp.json();
 }
 
-export async function getProviders(token: string): Promise<ProvidersResponse> {
-  const resp = await apiFetch('/config/providers', { headers: authHeaders(token) });
+const jsonInit = (token: string, method: string, body?: unknown): RequestInit => ({
+  method,
+  headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+  ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+});
+
+export async function getChannels(token: string): Promise<ChannelsResponse> {
+  const resp = await apiFetch('/config/channels', { headers: authHeaders(token) });
   return resp.json();
 }
 
-export async function upsertProvider(
+export async function upsertChannel(token: string, id: string, data: ChannelUpdate): Promise<ChannelsResponse> {
+  const resp = await apiFetch(`/config/channels/${encodeURIComponent(id)}`, jsonInit(token, 'PUT', data));
+  return resp.json();
+}
+
+export async function deleteChannel(token: string, id: string): Promise<ChannelsResponse> {
+  const resp = await apiFetch(`/config/channels/${encodeURIComponent(id)}`, { method: 'DELETE', headers: authHeaders(token) });
+  return resp.json();
+}
+
+/** Pull the model list: a saved channel by id, or draft type/base_url/api_key (empty key = the channel's). */
+export async function pullChannelModels(
   token: string,
-  name: string,
-  data: { base_url?: string; api_key?: string; model?: string },
-): Promise<ProvidersResponse> {
-  const resp = await apiFetch(`/config/providers/${encodeURIComponent(name)}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-    body: JSON.stringify(data),
-  });
+  data: { channel?: string; type?: string; base_url?: string; api_key?: string },
+): Promise<{ type: string; models: string[] }> {
+  const resp = await apiFetch('/config/channels/models', jsonInit(token, 'POST', data));
   return resp.json();
 }
 
-export async function deleteProvider(token: string, name: string): Promise<ProvidersResponse> {
-  const resp = await apiFetch(`/config/providers/${encodeURIComponent(name)}`, {
-    method: 'DELETE',
-    headers: authHeaders(token),
-  });
+/** Result of POST /config/channels/{id}/test. failure_kind comes from providers/failure.classify. */
+export interface ChannelTestResult {
+  ok: boolean;
+  channel: string;
+  type: string;
+  model: string;
+  stream: boolean;
+  elapsed_ms: number;
+  status_code: number | null;
+  reply?: string;
+  failure_kind?: string;
+  error?: string;
+}
+
+/** One tiny real request on a saved channel (its saved key); a non-empty model tests that model instead. */
+export async function testChannel(token: string, id: string, model = ''): Promise<ChannelTestResult> {
+  const resp = await apiFetch(`/config/channels/${encodeURIComponent(id)}/test`, jsonInit(token, 'POST', { model }));
   return resp.json();
 }
 
-export async function setActiveProvider(token: string, provider: string): Promise<ProvidersResponse> {
-  const resp = await apiFetch('/config/active-provider', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-    body: JSON.stringify({ provider }),
-  });
+/** A role's fallback order (channel ids). */
+export async function updateFallbacks(token: string, role: string, fallbacks: string[]): Promise<ChannelsResponse> {
+  const resp = await apiFetch(`/config/fallbacks/${encodeURIComponent(role)}`, jsonInit(token, 'PUT', { fallbacks }));
   return resp.json();
 }
 
-export async function updateFallbacks(
-  token: string,
-  fallbacks: FallbackEntryUpdate[],
-): Promise<ProvidersResponse> {
-  const resp = await apiFetch('/config/fallbacks', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-    body: JSON.stringify({ fallbacks }),
-  });
+export async function setModelVision(token: string, model: string, vision: boolean): Promise<ChannelsResponse> {
+  const resp = await apiFetch('/config/model-vision', jsonInit(token, 'PUT', { model, vision }));
   return resp.json();
 }
 
-export async function setModelVision(token: string, model: string, vision: boolean): Promise<ProvidersResponse> {
-  const resp = await apiFetch('/config/model-vision', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-    body: JSON.stringify({ model, vision }),
-  });
-  return resp.json();
-}
-
-export async function getSystemModel(token: string, slot: string): Promise<SystemModelPublic> {
-  const resp = await apiFetch(`/config/system-models/${encodeURIComponent(slot)}`, { headers: authHeaders(token) });
-  return resp.json();
-}
-
-export async function updateSystemModel(
-  token: string,
-  slot: string,
-  data: { provider?: string; model?: string; base_url?: string; api_key?: string },
-): Promise<SystemModelPublic> {
-  const resp = await apiFetch(`/config/system-models/${encodeURIComponent(slot)}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-    body: JSON.stringify(data),
-  });
+/** node_models.<node_id>: undefined keeps a field, empty string clears it (empty channel = main). */
+export async function updateNodeModel(token: string, nodeId: string, data: Partial<ChannelRef>): Promise<ChannelRef> {
+  const resp = await apiFetch(`/config/node-models/${encodeURIComponent(nodeId)}`, jsonInit(token, 'PUT', data));
   return resp.json();
 }
 
@@ -936,30 +935,6 @@ export async function getAllToolNames(token: string): Promise<string[]> {
   // client settings page can show recommended tools plus every other tool returned
   // by the running server, while failed auth still falls back in the UI.
   const resp = await apiFetch('/admin/config/all-tool-names', { headers: authHeaders(token) });
-  return resp.json();
-}
-
-// ── Model config ──
-
-export async function getModelConfig(token: string): Promise<{
-  model: string;
-  base_url: string;
-  api_key_present: boolean;
-  api_key?: string;
-}> {
-  const resp = await apiFetch('/config/openai/secret', { headers: authHeaders(token) });
-  return resp.json();
-}
-
-export async function updateModelConfig(
-  token: string,
-  params: { model?: string; base_url?: string; api_key?: string },
-): Promise<any> {
-  const resp = await apiFetch('/config/openai', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
-    body: JSON.stringify(params),
-  });
   return resp.json();
 }
 
@@ -1152,8 +1127,7 @@ export interface ActiveNodeResponse {
   effective_provider?: string;
   effective_model?: string;
   effective_base_url?: string;
-  node_provider?: string;
-  node_model?: string;
+  effective_channel?: string;
 }
 
 export async function getActiveNode(sessionId: string): Promise<ActiveNodeResponse> {
@@ -1172,15 +1146,20 @@ export async function switchNode(sessionId: string, targetNodeId: string): Promi
 
 // ── App config (public, no auth needed) ──
 
+export interface ChannelSummary {
+  id: string;
+  name: string;
+  type: string;
+  model: string;
+}
+
 export interface AppConfigPublic {
   version?: number;
-  provider: string;
-  openai: { model: string; base_url: string; api_key_present?: boolean; api_key?: string };
+  main_model: string;
+  channels: ChannelSummary[];
   entry_node_id?: string;
   default_entry_node_id?: string;
   shell?: { entry_node_id?: string };
-  // [2026-06-07] Provider name → default model mapping for all configured providers.
-  provider_models?: Record<string, string>;
 }
 
 export async function getConfig(): Promise<AppConfigPublic> {
@@ -1279,7 +1258,9 @@ export async function compactSession(sessionId: string, keepRecent = 6): Promise
   // How: read the stored token and include auth headers only when a token exists.
   // Purpose: preserve existing callers while protecting manual compaction.
   const _token = getStoredAdminToken();
+  // 压缩要等摘要模型返回，可能远超普通写请求的上限。
   const resp = await apiFetch(`/sessions/${encodeURIComponent(sessionId)}/compact`, {
+    timeoutMs: LONG_TIMEOUT_MS,
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...(_token ? authHeaders(_token) : {}) },
     body: JSON.stringify({ keep_recent: keepRecent }),
