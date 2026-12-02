@@ -64,3 +64,12 @@ def test_onebot_cache_only_touches_onebot_prefix(tmp_path, monkeypatch) -> None:
     assert not stale.exists()
     assert fresh.exists()
     assert other.exists()
+
+
+def test_stocktool_cache(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(dc, "DATA_DIR", tmp_path)
+    stale = _touch(tmp_path / "stocktool" / "cache" / "q.json")
+    keep = _touch(tmp_path / "stocktool" / "watchlist.json")
+    dc.purge_stocktool_cache()
+    assert not stale.exists()
+    assert keep.exists()

@@ -10,6 +10,7 @@ Crontab every 6h. Pure Python, no LLM calls.
 4. attachments (>24h)
 5. QQ/NapCat internal media/cache files (>7d, conservative; NapCat/temp kept)
 6. OneBot adapter caches data/cache/onebot_* (>24h)
+7. stocktool quote cache data/stocktool/cache (>24h)
 """
 
 import logging
@@ -68,6 +69,9 @@ QQ_CACHE_PROTECTED_DIR_PARTS = (
 # index of already-stored attachments). Same age as attachments.
 ONEBOT_CACHE_MAX_AGE = float(os.getenv("CLONOTH_ONEBOT_CACHE_MAX_AGE_SECONDS", str(24 * 3600)))
 ONEBOT_CACHE_GLOB = "onebot_*"
+
+# stocktool quote/parse cache; stale entries are re-fetched.
+STOCKTOOL_CACHE_MAX_AGE = float(os.getenv("CLONOTH_STOCKTOOL_CACHE_MAX_AGE_SECONDS", str(24 * 3600)))
 
 TEMP_GLOBS = [
     "chat_dump_*", "chat_chunk_*", "chat_compact_*", "chat_messages_*",
@@ -478,7 +482,7 @@ def purge_qq_internal_cache():
     )
 
 
-# ── OneBot caches ─────────────────
+# ── OneBot / stocktool caches ─────────────────
 def purge_onebot_cache():
     """Delete stale data/cache/onebot_* files; other data/cache users are untouched."""
     if ONEBOT_CACHE_MAX_AGE <= 0:
@@ -606,6 +610,14 @@ def purge_old_logs():
     logging.info("[logs] deleted %d files", deleted)
 
 
+def purge_stocktool_cache():
+    if STOCKTOOL_CACHE_MAX_AGE <= 0:
+        logging.info("[stocktool_cache] disabled")
+        return
+    purge_dir(DATA_DIR / "stocktool" / "cache", STOCKTOOL_CACHE_MAX_AGE,
+              "stocktool_cache", recursive=True)
+
+
 def purge_llm_audits(directory: Path = LLM_AUDITS_DIR, *, max_age_hours: float | None = None,
                      max_total_mb: float | None = None):
     """Delete audit records older than engine.audit.max_age_hours, then the oldest
@@ -681,6 +693,7 @@ def main():
         (purge_expired_transcripts, {}),
         (purge_old_logs, {}),
         (purge_llm_audits, {}),
+        (purge_stocktool_cache, {}),
     ]
 
     for fn, kw in tasks:
