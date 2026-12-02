@@ -1,12 +1,14 @@
-"""One entry point for local / server checks: backend tests, optional frontend build.
+"""One entry point for local / server checks: backend tests, node+config self-check, optional frontend build.
 
-    python scripts/check.py [--suite all|backend|frontend] [--skip-frontend] [--with-frontend]
+    python scripts/check.py [--suite all|backend|nodes|frontend] [--skip-frontend] [--with-frontend]
                             [--jobs N] [--output DIR] [pytest targets...]
 
-Default suite: backend; frontend only with --with-frontend (servers do not build the
-frontend). Results go to test-results/check-<yyyymmdd-HHMMSS>/ (git-ignored): one
-<suite>.log per suite, backend.xml (JUnit) and summary.json. Only the latest 5 check-*
-runs are kept. Exit code 0 when every suite passes, otherwise 1.
+Default suites: backend + nodes; frontend only with --with-frontend (servers do not build
+the frontend). The nodes suite runs scripts/doctor.py against the tracked config.example.yaml
+(a pre-push gate for repository content); after deploying, run scripts/doctor.py itself to
+check the local data/config.yaml. Results go to test-results/check-<yyyymmdd-HHMMSS>/ (git-ignored): one
+<suite>.log per suite, backend.xml (JUnit), doctor.json and summary.json. Only the latest
+5 check-* runs are kept. Exit code 0 when every suite passes, otherwise 1.
 """
 from __future__ import annotations
 
@@ -70,6 +72,14 @@ def suite_backend(out: Path, args: argparse.Namespace) -> int:
     return code
 
 
+def suite_nodes(out: Path, args: argparse.Namespace) -> int:
+    # check 是推送前门禁，只管入库内容：固定以 config.example.yaml 为配置，不受本机 data/config.yaml 影响。
+    # 部署后自检（查 data/config.yaml）直接运行 scripts/doctor.py。
+    cmd = [sys.executable, "-X", "utf8", "-B", str(ROOT / "scripts" / "doctor.py"), "--json",
+           "--config", "config.example.yaml"]
+    return _run(cmd, out / "nodes.log", timeout=SUITE_TIMEOUT_SEC, stdout_path=out / "doctor.json")
+
+
 def suite_frontend(out: Path, args: argparse.Namespace) -> int:
     log_path = out / "frontend.log"
     npm = shutil.which("npm")
@@ -82,7 +92,7 @@ def suite_frontend(out: Path, args: argparse.Namespace) -> int:
     return _run([npm, "run", "build"], log_path, timeout=FRONTEND_TIMEOUT_SEC, cwd=FRONTEND_DIR, env=env)
 
 
-SUITES = {"backend": suite_backend, "frontend": suite_frontend}
+SUITES = {"backend": suite_backend, "nodes": suite_nodes, "frontend": suite_frontend}
 
 
 def _selected(args: argparse.Namespace) -> list[str]:
@@ -91,7 +101,7 @@ def _selected(args: argparse.Namespace) -> list[str]:
     elif args.suite:
         names = [args.suite]
     else:
-        names = ["backend"] + (["frontend"] if args.with_frontend else [])
+        names = ["backend", "nodes"] + (["frontend"] if args.with_frontend else [])
     if args.skip_frontend:
         names = [n for n in names if n != "frontend"]
     return names
@@ -114,7 +124,8 @@ def _prune_runs() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run Clonoth checks on repository content")
+        description="Run Clonoth checks on repository content (nodes suite uses config.example.yaml; "
+                    "run scripts/doctor.py after deploying to check data/config.yaml)")
     parser.add_argument("--suite", choices=["all", *SUITES])
     parser.add_argument("--skip-frontend", action="store_true")
     parser.add_argument("--with-frontend", action="store_true")
