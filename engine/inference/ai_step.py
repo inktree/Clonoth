@@ -320,6 +320,7 @@ async def _handle_tool_calls_inner(ls: _LoopState, resp, step: int) -> TaskActio
         thought_summary=getattr(resp, "thought_summary", None) or "",
         inline_data=resp.inline_data or [],
         usage=dict(ls.last_usage) if ls.last_usage else {},
+        context=dict(ls.last_context or {}),
         # [thinking-time 2026-06-01] Persist precise reasoning timing from stream.
         reasoning_started_at=getattr(ls, '_reasoning_started_iso', '') or '',
         reasoning_ended_at=getattr(ls, '_reasoning_ended_iso', '') or '',
@@ -1270,6 +1271,8 @@ async def run_ai_node(
         downstream_info=downstream_info, switch_info=switch_info,
         task_context=rctx.task_context,
         has_active_children=False,
+        workspace_root=rctx.workspace_root,
+        runtime_cfg=runtime_cfg,
     )
     if _cache_warm_fork_tools is not None:
         # Keep the exact same tools array in the API payload to preserve 100% of parent's Prefix KV Cache,
@@ -1332,7 +1335,7 @@ async def run_ai_node(
     # ---- 推理循环 ----
     for step in range(step_count, max_steps):
         # Phase 3 Hook System：循环顶部统一触发 before_step。
-        # 原因：取消、preempt 注入、microcompact、proactive snip 和自动压缩都属于
+        # 原因：取消、preempt 注入和自动压缩都属于
         # prompt 生成前的可插拔检查。做法：把完整 loop state 放入 HookContext.extra，
         # 由 PreemptChecker 与 CompactChecker 按优先级执行。目的：减少 ai_step.py
         # 中的硬编码控制流，同时保持旧行为顺序不变。
@@ -1390,6 +1393,7 @@ async def run_ai_node(
             "usage": dict(resp.usage or {}),
         }
         ls.last_usage = dict(resp.usage or {})
+        ls.last_context = (ls.plugin_data.get("context") or {}).get("request")
         if isinstance(ls.last_usage.get("prompt_tokens"), int):
             ls.last_prompt_tokens = ls.last_usage["prompt_tokens"]
             ls.compacted = False

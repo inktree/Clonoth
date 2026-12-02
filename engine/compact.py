@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from clonoth_fs import atomic_write_json
+from engine.context_window.meter import estimate, message_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -81,153 +82,6 @@ def is_compact_circuit_open(session_id: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-#  P1 Microcompact — time-based tool_result cleanup
-#  When last assistant message is older than gap_minutes (cache expired),
-#  clear old tool_result contents, keeping only the most recent ones.
-# ---------------------------------------------------------------------------
-
-_MICROCOMPACT_PLACEHOLDER = "[tool result cleared — cache expired]"
-
-
-def _build_microcompact_content(content: str, tool_name: str) -> str:
-    """Build one consistent compact placeholder for runtime and stored messages."""
-    if content.startswith('Tool result for "'):
-        first_line = content.split("\n", 1)[0][:200]
-        return first_line + "\n" + _MICROCOMPACT_PLACEHOLDER
-    preview = content[:120].replace("\n", " ")
-    return f"[tool result ({tool_name}): {preview}...]\n{_MICROCOMPACT_PLACEHOLDER}"
-
-
-def microcompact_messages(
-    messages: list[dict[str, Any]],
-    *,
-    gap_minutes: int = 60,
-    keep_recent: int = 5,
-    min_tool_results: int = 3,
-) -> tuple[list[dict[str, Any]], int]:
-    """Time-based microcompact: clear old tool_result contents.
-
-    Triggered when the last assistant message is older than gap_minutes,
-    indicating the provider's prompt cache has likely expired.
-    Clears tool_result content for all but the most recent `keep_recent` results.
-
-    Returns (messages, cleared_count). Messages are modified in-place.
-    """
-    from datetime import datetime, timezone
-
-    # Find last assistant message timestamp
-    last_assistant_ts = None
-    for msg in reversed(messages):
-        meta = msg.get("_meta", {})
-        if isinstance(meta, dict):
-            mt = meta.get("message_type", "")
-            if mt == "assistant" or msg.get("role") == "assistant":
-                ts_str = meta.get("timestamp", "")
-                if ts_str:
-                    try:
-                        last_assistant_ts = datetime.fromisoformat(ts_str)
-                        if last_assistant_ts.tzinfo is None:
-                            last_assistant_ts = last_assistant_ts.replace(tzinfo=timezone.utc)
-                    except Exception:
-                        pass
-                break
-
-    if last_assistant_ts is None:
-        return messages, 0
-
-    now = datetime.now(timezone.utc)
-    gap = (now - last_assistant_ts).total_seconds() / 60.0
-    if gap < gap_minutes:
-        return messages, 0
-
-    # Collect tool_result indices (only count non-trivial tool results > 200 chars)
-    tr_indices: list[int] = []
-    for i, msg in enumerate(messages):
-        meta = msg.get("_meta", {})
-        is_tr = False
-        if msg.get("role") == "tool" or msg.get("message_type") == "tool_result":
-            is_tr = True
-        elif isinstance(meta, dict) and meta.get("message_type") == "tool_result":
-            is_tr = True
-        elif isinstance(msg.get("content"), str) and msg["content"].startswith('Tool result for "'):
-            is_tr = True
-        if is_tr:
-            content = msg.get("content", "")
-            if isinstance(content, str) and len(content) > 200:
-                tr_indices.append(i)
-
-    if len(tr_indices) < min_tool_results:
-        return messages, 0
-
-    # Clear all but the last `keep_recent` tool results
-    to_clear = tr_indices[:-keep_recent] if keep_recent > 0 else tr_indices
-    cleared = 0
-    for idx in to_clear:
-        msg = messages[idx]
-        content = msg.get("content", "")
-        if isinstance(content, str) and len(content) > 200 and not content.endswith(_MICROCOMPACT_PLACEHOLDER):
-            tname = str(msg.get("name") or (msg.get("_meta") or {}).get("name") or "tool")
-            new_content = _build_microcompact_content(content, tname)
-            msg["content"] = new_content
-            meta = msg.get("_meta")
-            if isinstance(meta, dict):
-                if "tool_result_raw_inline" in meta:
-                    meta["tool_result_raw_inline"] = new_content
-                meta.pop("tool_result_structured", None)
-            cleared += 1
-
-    if cleared:
-        logger.info(
-            "microcompact: cleared %d/%d tool_results (gap=%.0fmin, kept=%d recent)",
-            cleared, len(tr_indices), gap, keep_recent,
-        )
-
-    return messages, cleared
-
-
-def microcompact_store(
-    stored_msgs: list[Any],
-    *,
-    keep_recent: int = 5,
-    min_tool_results: int = 3,
-) -> tuple[list[Any], int]:
-    """Apply microcompact clearing to ConversationStore Message objects for persistence."""
-    tr_indices: list[int] = []
-    for i, msg in enumerate(stored_msgs):
-        meta = getattr(msg, "meta", None)
-        is_tr = (
-            getattr(msg, "role", "") == "tool"
-            or getattr(msg, "message_type", "") == "tool_result"
-            or (isinstance(meta, dict) and meta.get("message_type") == "tool_result")
-            or (isinstance(getattr(msg, "content", ""), str) and msg.content.startswith('Tool result for "'))
-        )
-        if is_tr and isinstance(getattr(msg, "content", ""), str) and len(msg.content) > 200:
-            tr_indices.append(i)
-
-    if len(tr_indices) < min_tool_results:
-        return stored_msgs, 0
-
-    to_clear = tr_indices[:-keep_recent] if keep_recent > 0 else tr_indices
-    cleared = 0
-    for idx in to_clear:
-        msg = stored_msgs[idx]
-        content = getattr(msg, "content", "")
-        if isinstance(content, str) and len(content) > 200 and not content.endswith(_MICROCOMPACT_PLACEHOLDER):
-            tname = str(getattr(msg, "name", "") or (getattr(msg, "meta", None) or {}).get("name") or "tool")
-            new_content = _build_microcompact_content(content, tname)
-            msg.content = new_content
-            if isinstance(getattr(msg, "meta", None), dict):
-                if "tool_result_raw_inline" in msg.meta:
-                    msg.meta["tool_result_raw_inline"] = new_content
-                msg.meta.pop("tool_result_structured", None)
-            cleared += 1
-
-    if cleared:
-        invalidate_stale_usage(stored_msgs)
-    return stored_msgs, cleared
-
-
-# ---------------------------------------------------------------------------
 #  Summary formatting
 # ---------------------------------------------------------------------------
 
@@ -275,23 +129,16 @@ def should_compact(
     threshold_tokens: int,
     last_prompt_tokens: int | None = None,
 ) -> bool:
-    """Return True if estimated/actual token count exceeds *threshold_tokens*.
+    """Return True if actual (or estimated) prompt tokens exceed *threshold_tokens*.
 
-    If *last_prompt_tokens* (from the previous LLM response's usage) is
-    available, use that directly.  Otherwise, estimate from character count
-    (~3 chars per token for mixed CJK/English content).
+    *last_prompt_tokens* (from the previous LLM response's usage) wins when
+    available; otherwise the history is estimated with engine.context_window.meter.
     """
     if threshold_tokens <= 0:
         return False
     if last_prompt_tokens is not None:
         return last_prompt_tokens > threshold_tokens
-    # Fallback: estimate from full message tokens (content + tool_calls + multimodal)
-    total_tokens = 0
-    for m in messages:
-        total_tokens += estimate_message_tokens(m)
-        if total_tokens > threshold_tokens:
-            return True
-    return total_tokens > threshold_tokens
+    return estimate(messages) > threshold_tokens
 
 
 def _source_task_id_from_message_like(message: Any) -> str:
@@ -339,37 +186,6 @@ def is_snipped_message(message: Any) -> bool:
     """Return True if message is an L2 snipped task stub."""
     content = _content_from_message_like(message)
     return isinstance(content, str) and content.startswith("[Task summary — original messages snipped]")
-
-
-def estimate_message_tokens(message: Any) -> int:
-    """Estimate tokens of a Message or dict (including text, tool_calls, raw_parts, and images)."""
-    content = _content_from_message_like(message)
-    chars = 0
-    if isinstance(content, str):
-        chars += len(content)
-    elif isinstance(content, list):
-        for part in content:
-            if isinstance(part, dict):
-                t = part.get("text")
-                if isinstance(t, str):
-                    chars += len(t)
-                elif part.get("type") in ("image_url", "image") or "inlineData" in part:
-                    chars += 3200  # ~1600 tokens per image
-    tool_calls = message.get("tool_calls") if isinstance(message, dict) else getattr(message, "tool_calls", None)
-    if tool_calls:
-        chars += len(json.dumps(tool_calls, ensure_ascii=False, default=str))
-    meta = (message.get("_meta") or message.get("meta")) if isinstance(message, dict) else getattr(message, "meta", None)
-    completion_toks = 0
-    if isinstance(meta, dict):
-        usage = meta.get("usage")
-        if isinstance(usage, dict):
-            ct = usage.get("completion_tokens")
-            if not isinstance(ct, bool) and isinstance(ct, (int, float)) and ct > 0:
-                completion_toks = int(ct)
-        md = meta.get("metadata")
-        if isinstance(md, dict) and md and not chars and not completion_toks:
-            chars += len(json.dumps(md, ensure_ascii=False, default=str))
-    return max(completion_toks, chars // 2, 1)
 
 
 def invalidate_stale_usage(messages: list[Any]) -> None:
@@ -476,7 +292,7 @@ def compute_effective_keep_recent(
     if total_segs <= 1:
         return total_segs
     actual_keep = max(1, min(int(keep_recent or 6), total_segs - 1))
-    seg_tokens = [sum(estimate_message_tokens(m) for m in seg) for seg in segments]
+    seg_tokens = [estimate(seg) for seg in segments]
 
     if threshold_tokens > 0:
         # Low watermark: target ~55% of threshold_tokens ( reserving ~45k for system prompt + tools + summary )
@@ -489,7 +305,7 @@ def compute_effective_keep_recent(
     # Ensure every compaction frees a meaningful chunk of history (at least ~10% of threshold
     # or 45% of total conversation tokens) rather than just 1-2k tokens of a tiny leading segment.
     total_conv_tokens = sum(seg_tokens)
-    snipped_tokens = sum(estimate_message_tokens(m) for m in (prefix_msgs or []) if is_snipped_message(m))
+    snipped_tokens = sum(message_tokens(m) for m in (prefix_msgs or []) if is_snipped_message(m))
     min_free_target = min(
         max(16_000, int((threshold_tokens or 200_000) * 0.10)),
         int(total_conv_tokens * 0.45),

@@ -510,15 +510,15 @@ def test_manage_memory_action_permissions_prune_schema_and_enforce_synonyms(mode
 
 
 @pytest.mark.parametrize("prompt,estimate,threshold,source,effective", [
-    (80000, 12000, 160000, "provider_reported", 80000),
-    (0, 40000, 100000, "char_estimate", 40000),
-    (-1, 200000, 160000, "char_estimate", 200000),
+    (80000, 12000, 256000, "provider_reported", 80000),
+    (0, 40000, 100000, "estimate", 40000),
+    (-1, 300000, 256000, "estimate", 300000),
 ])
 def test_get_context_window_exposes_token_metrics_and_does_not_limit_calls(tmp_path, monkeypatch, prompt, estimate, threshold, source, effective):
     from toolbox.builtins import tasks
     import httpx
 
-    cfg = {} if threshold == 160000 else {"engine": {"compact": {"threshold_tokens": threshold}}}
+    cfg = {} if threshold == 256000 else {"engine": {"compact": {"threshold_tokens": threshold}}}
     monkeypatch.setattr(tasks, "load_runtime_config", lambda root: cfg)
     urls = []
     def respond(request):
@@ -583,7 +583,7 @@ def test_ai_step_rejects_ungranted_memory_actions_before_execution(monkeypatch, 
     node = Node(id="reader", type="ai", tool_access=ToolAccess(mode="allowlist", allow=["manage_memory:list"]))
     ls = SimpleNamespace(node=node, messages=[], formatter=NativeToolFormatter(),
         allowed_real_tools={"manage_memory", "save_memory", "list_memories", "delete_memory"},
-        allowed_pseudo_tools=set(), provider=SimpleNamespace(name="test"), last_usage={}, openai_tools=[],
+        allowed_pseudo_tools=set(), provider=SimpleNamespace(name="test"), last_usage={}, last_context=None, openai_tools=[],
         rctx=SimpleNamespace(tool_call_log=[], response_info={}, current_llm_request_id=""),
         _reasoning_started_iso="", _reasoning_ended_iso="")
     tc = SimpleNamespace(id="call", name=name, arguments=args)

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from io import StringIO
 from threading import RLock
 from types import SimpleNamespace
@@ -57,33 +57,6 @@ def test_gemini_prompt_not_double_counted_and_reasoning_preserved():
         "cached_prompt_tokens": 40,
     }
     assert "reasoning_tokens" not in _parse_usage({"thoughtsTokenCount": "7"})
-
-
-def test_microcompact_runtime_and_store_have_identical_content():
-    old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
-    content = "long tool output\n" * 100
-    messages = [{"role": "assistant", "content": "ok", "_meta": {"timestamp": old}}]
-    stored = []
-    for _ in range(3):
-        messages.append({
-            "role": "tool",
-            "name": "search",
-            "content": content,
-            "_meta": {"usage": {"prompt_tokens": 1000}},
-        })
-        stored.append(SimpleNamespace(
-            role="tool",
-            name="search",
-            content=content,
-            meta={"usage": {"prompt_tokens": 1000}},
-        ))
-    _, count = compact.microcompact_messages(messages, keep_recent=1)
-    _, stored_count = compact.microcompact_store(stored, keep_recent=1)
-    assert count == stored_count == 2
-    assert messages[1]["content"] == stored[0].content
-    assert stored[0].meta["usage"]["_compacted_stale"] is True
-    assert stored[-1].content == content
-    assert compact.estimate_message_tokens({"tool_calls": [{"value": object()}]}) > 0
 
 
 def test_reasoning_survives_formatter_boundary():
@@ -909,19 +882,6 @@ def test_same_task_preempt_subsegments_preserve_tool_rounds(use_flag):
     assert compact.count_real_task_segments(messages) == 3
     # Multiple inbound user messages alone are not completed turns.
     assert len(compact.split_task_segments([messages[0], messages[2]])[1]) == 1
-
-
-def test_compact_token_estimates_use_completion_and_cjk():
-    assert compact.estimate_message_tokens({"role": "assistant", "content": "中" * 20}) == 10
-    assert compact.estimate_message_tokens({"role": "assistant", "content": "short", "_meta": {
-        "usage": {"completion_tokens": 900},
-    }}) == 900
-    assert compact.estimate_message_tokens({"role": "assistant", "content": "a" * 40, "_meta": {
-        "usage": {"completion_tokens": True},
-    }}) == 20
-    assert compact.estimate_message_tokens({"role": "user", "content": [
-        {"type": "image_url", "image_url": {"url": "image"}},
-    ]}) == 1600
 
 
 def test_dream_hit_cache_prunes_orphans_even_with_empty_topology(tmp_path):
