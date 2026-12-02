@@ -772,7 +772,7 @@ def _tool_memory_ns(ctx: Any) -> str:
     """Namespace for memory tools, from the ToolContext."""
     from clonoth_runtime import load_runtime_config
 
-    _ns_extra = getattr(ctx, "node_extra", None) or getattr(ctx, "_node_extra", None) or {}
+    _ns_extra = getattr(ctx, "_node_extra", None) or {}
     _ctx_node_id = ctx.node_id or getattr(ctx, "_node_id", "") or ""
     try:
         _cfg = load_runtime_config(ctx.workspace_root)
