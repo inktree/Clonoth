@@ -6,6 +6,7 @@
 import { useEffect, useRef, useState } from 'react';
 
 import { synthesizeSpeech } from '../../api/supervisorClient';
+import { parseTtsSegments, type TtsSegment } from '../../utils/ttsMarkup';
 import type { MessageRole, MessageStatus, TextBlock, ToolExecution, WsMessage } from '../../types/message';
 import { getConversationKey } from '../../store/chatTypes';
 import { useChatStore } from '../../store/chatStore';
@@ -16,6 +17,7 @@ import { mergeThinkingBlocksForDisplay } from './displayBlocks';
 import { BLOCK_STACK_CLASS, type MessageRenderContext } from './renderingConstants';
 import { PluginSlotHost } from '../plugins/PluginSlotHost';
 import { Icon } from '../common';
+import { describeAbortReason } from '../../store/eventReducerState';
 
 interface MessageCardProps {
   message: WsMessage;
@@ -38,18 +40,18 @@ const ROLE_STYLES: Record<MessageRole, { row: string; label: string }> = {
   },
   assistant: {
     row: 'bg-[var(--duties-panel)]',
-    label: 'text-blue-600',
+    label: 'text-[var(--duties-info)]',
   },
   system: {
-    row: 'bg-orange-50/60',
-    label: 'text-orange-600',
+    row: 'bg-[var(--duties-warning)]/5',
+    label: 'text-[var(--duties-warning)]',
   },
   // Why: dispatch callbacks need a visual lane separate from user, assistant, and
   // system cards. How: apply a subtle purple row and label. Purpose: the callback
   // remains fully expanded while being easy to scan.
   dispatch_callback: {
-    row: 'bg-purple-50/40',
-    label: 'text-purple-600',
+    row: 'bg-[var(--duties-special)]/5',
+    label: 'text-[var(--duties-special)]',
   },
 };
 
@@ -88,10 +90,10 @@ function getRoleLabel(message: WsMessage): string {
 }
 
 function getStatusClassName(status: MessageStatus): string {
-  if (status === 'failed') return 'text-red-600';
-  if (status === 'cancelled') return 'text-gray-500';
-  if (status === 'awaiting_approval') return 'text-orange-600';
-  if (isActiveStatus(status)) return 'text-blue-600';
+  if (status === 'failed') return 'text-[var(--duties-danger)]';
+  if (status === 'cancelled') return 'text-[var(--duties-tertiary)]';
+  if (status === 'awaiting_approval') return 'text-[var(--duties-warning)]';
+  if (isActiveStatus(status)) return 'text-[var(--duties-info)]';
   return 'text-[var(--duties-tertiary)]';
 }
 
@@ -121,31 +123,23 @@ function sanitizeTtsText(text: string): string {
 
 function stripNonSpokenTtsSources(text: string): string {
   return text
-    .replace(/```[\s\S]*?```/g, '')
-    .replace(/`[^`]*<\/?tts[^`]*`/gi, '')
-    .replace(/`[^`]*\[\[\/?tts\]\][^`]*`/gi, '')
     .replace(/<<<TOOL_CALL>>>[\s\S]*?<<<END_TOOL_CALL>>>/g, '')
     .replace(/<<<TOOL_CALL_RESULT[\s\S]*?<\/TOOL_CALL_RESULT>/g, '');
 }
 
-function getMarkedTtsSegments(text: string): string[] {
-  const spokenSource = stripNonSpokenTtsSources(text);
-  const segments = [
-    ...Array.from(spokenSource.matchAll(/<tts>([\s\S]*?)<\/tts>/gi), (match) => match[1] || ''),
-    ...Array.from(spokenSource.matchAll(/\[\[tts\]\]([\s\S]*?)\[\[\/tts\]\]/gi), (match) => match[1] || ''),
-  ];
-  return segments
-    .map((segment) => sanitizeTtsText(segment))
-    .filter(Boolean);
+function getMarkedTtsSegments(text: string): TtsSegment[] {
+  return parseTtsSegments(stripNonSpokenTtsSources(text)).segments
+    .map((segment) => ({ ...segment, text: sanitizeTtsText(segment.text) }))
+    .filter((segment) => segment.text);
 }
 
-function getSpeakableSegments(message: WsMessage): string[] {
+function getSpeakableSegments(message: WsMessage): TtsSegment[] {
   const text = getMessageText(message);
   const markedSegments = getMarkedTtsSegments(text);
-  if (markedSegments.length > 0) return markedSegments.map((segment) => segment.slice(0, 4000));
+  if (markedSegments.length > 0) return markedSegments;
 
-  const fallback = sanitizeTtsText(text).slice(0, 4000);
-  return fallback ? [fallback] : [];
+  const fallback = sanitizeTtsText(parseTtsSegments(stripNonSpokenTtsSources(text)).display);
+  return fallback ? [{ text: fallback, voice: '', instruction: '', backend: '' }] : [];
 }
 
 const MAX_TTS_PLAYBACK_MS = 120_000;
@@ -219,12 +213,13 @@ function rememberAutoTtsPlayedKey(key: string) {
 }
 
 type GlobalTtsTask = {
-  segments: string[];
+  segments: TtsSegment[];
   conversationKey: string;
   sessionId?: string;
   volume: number;
-  backend: 'mimo' | 'ryza_onnx';
-  preset: string;
+  /** Browser preference; a backend/voice on the <tts> tag wins. */
+  backend: string;
+  voice: string;
   onStart?: () => void;
   onEnd?: () => void;
 };
@@ -232,12 +227,16 @@ type GlobalTtsTask = {
 async function playGlobalTtsTask(task: GlobalTtsTask): Promise<void> {
   for (const segment of task.segments) {
     try {
+      const backend = segment.backend || task.backend;
+      // The preferred voice belongs to the preferred backend; never send it to another one.
+      const voice = segment.voice || (backend === task.backend ? task.voice : '');
       const result = await synthesizeSpeech({
-        text: segment,
+        text: segment.text,
         conversation_key: task.conversationKey,
-        backend: task.backend,
-        ...(task.backend === 'ryza_onnx' ? { preset: task.preset } : {}),
-        response_format: 'wav',
+        ...(backend ? { backend } : {}),
+        ...(voice ? { voice } : {}),
+        ...(segment.instruction ? { instruction: segment.instruction } : {}),
+        format: 'wav',
       });
       const attachment = result.attachment;
       const href = attachment?.path ? await fetchAuthenticatedAttachmentBlobUrl(attachment.path, task.sessionId) : '';
@@ -275,7 +274,8 @@ function enqueueGlobalTtsTask(task: GlobalTtsTask): void {
 
 export const MessageCard = ({ message, toolsById, prevRole, nextRole, isLastUserMessage }: MessageCardProps) => {
   const roleStyle = ROLE_STYLES[message.role];
-  const active = isActiveStatus(message.status);
+  // 作废卡片不再活动：它对应的那次请求已被中止，任务进度由重试生成的新卡片体现。
+  const active = !message.aborted && isActiveStatus(message.status);
   const attachments = message.attachments ?? [];
   const [isSpeaking, setIsSpeaking] = useState(false);
   const autoSpokenSegmentKeysRef = useRef<Set<string>>(readAutoTtsPlayedKeys());
@@ -285,13 +285,13 @@ export const MessageCard = ({ message, toolsById, prevRole, nextRole, isLastUser
   const setPendingVoiceReply = useClientPrefsStore((state) => state.setPendingVoiceReply);
   const ttsVolume = useClientPrefsStore((state) => state.ttsVolume);
   const ttsBackend = useClientPrefsStore((state) => state.ttsBackend);
-  const ttsVoicePreset = useClientPrefsStore((state) => state.ttsVoicePreset);
+  const ttsVoice = useClientPrefsStore((state) => state.ttsVoice);
   const messageText = message.role === 'assistant' ? getMessageText(message) : '';
   const markedSegments = message.role === 'assistant' ? getMarkedTtsSegments(messageText) : [];
   const speakableSegments = message.role === 'assistant' ? getSpeakableSegments(message) : [];
-  const speakableText = speakableSegments.join('\n\n');
+  const speakableText = speakableSegments.map((segment) => segment.text).join('\n\n');
 
-  const enqueueTtsSegments = (segments: string[]) => {
+  const enqueueTtsSegments = (segments: TtsSegment[]) => {
     if (segments.length === 0) return;
     enqueueGlobalTtsTask({
       segments,
@@ -299,7 +299,7 @@ export const MessageCard = ({ message, toolsById, prevRole, nextRole, isLastUser
       sessionId: message.sessionId || undefined,
       volume: ttsVolume,
       backend: ttsBackend,
-      preset: ttsVoicePreset,
+      voice: ttsVoice,
       onStart: () => {
         if (componentMountedRef.current) setIsSpeaking(true);
       },
@@ -323,11 +323,13 @@ export const MessageCard = ({ message, toolsById, prevRole, nextRole, isLastUser
 
   useEffect(() => {
     if (message.hydratedFromHistory || ttsReplyMode === 'off') return;
+    // 作废内容不自动朗读；已在流式阶段朗读的片段无法收回，但不再追加。
+    if (message.aborted) return;
     if (message.role !== 'assistant' || markedSegments.length === 0) return;
     if (!['streaming', 'running_tools', 'completed'].includes(message.status)) return;
     if (ttsReplyMode === 'voice-input' && !pendingVoiceReply) return;
     const newSegments = markedSegments.filter((segment, index) => {
-      const key = `${message.id}:${index}:${segment}`;
+      const key = `${message.id}:${index}:${segment.text}`;
       if (autoSpokenSegmentKeysRef.current.has(key)) return false;
       autoSpokenSegmentKeysRef.current.add(key);
       rememberAutoTtsPlayedKey(key);
@@ -395,11 +397,13 @@ export const MessageCard = ({ message, toolsById, prevRole, nextRole, isLastUser
             <time className="font-mono text-[0.55rem] text-[var(--duties-tertiary)]" dateTime={message.createdAt}>
               {formatTime(message.createdAt)}
             </time>
-            <span className={`font-mono text-[0.55rem] ${getStatusClassName(message.status)}`}>{STATUS_LABELS[message.status]}</span>
+            {message.aborted
+              ? <span className="font-mono text-[0.55rem] text-[var(--duties-warning)]">已作废</span>
+              : <span className={`font-mono text-[0.55rem] ${getStatusClassName(message.status)}`}>{STATUS_LABELS[message.status]}</span>}
             {message.source.nodeName && (
               <span className="font-mono text-[0.55rem] text-[var(--duties-tertiary)]">{message.source.nodeName}</span>
             )}
-            {active && <span aria-label="消息正在活动" className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-blue-500" />}
+            {active && <span aria-label="消息正在活动" className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--duties-info)]" />}
             {/* [AutoC 2026-08-24] 操作区移到 header 尾部：header 是注意力起点，
                 长消息滚动时底部按钮不可见；footer 行删除。用户消息始终显示，
                 助手消息只在完成态卡片显示（工具轮由折叠区承载，不放操作）。
@@ -441,7 +445,7 @@ export const MessageCard = ({ message, toolsById, prevRole, nextRole, isLastUser
         )}
 
         {dispatchSummary && (
-          <div className="mb-2 text-xs text-purple-700">
+          <div className="mb-2 text-xs text-[var(--duties-special)]">
             {dispatchSummary}
           </div>
         )}
@@ -456,6 +460,13 @@ export const MessageCard = ({ message, toolsById, prevRole, nextRole, isLastUser
             <p className="mt-1 whitespace-pre-wrap">{notice.text}</p>
           </details>
         ))}
+        {message.aborted && (
+          // 续接卡片不显示 header，所以作废说明放在正文上方，任何情况下都可见。
+          <p className="mb-1.5 flex items-center gap-1 font-mono text-[0.6rem] text-[var(--duties-warning)]" role="note">
+            <Icon name="cancel" size={12} />
+            本次生成已作废（{describeAbortReason(message.aborted.reason)}），以下内容不会写入历史
+          </p>
+        )}
         <div className={BLOCK_STACK_CLASS}>
           {mergeThinkingBlocksForDisplay(message.blocks)
             .filter((block) => {
@@ -473,13 +484,20 @@ export const MessageCard = ({ message, toolsById, prevRole, nextRole, isLastUser
               return (block as TextBlock).delivery === 'intermediate';
             })
             .map((block) => (
-              <RenderBlockView key={block.id} block={block} toolsById={toolsById} messageContext={messageContext} />
+              // 作废内容灰显 + 左侧虚线，与正常输出明确区分；重试提示等 notice 保持原样可读。
+              message.aborted && block.kind !== 'notice'
+                ? (
+                  <div key={block.id} aria-label="已作废的内容" className="border-l-2 border-dashed border-[var(--duties-warning)]/40 pl-2 opacity-45">
+                    <RenderBlockView block={block} toolsById={toolsById} messageContext={messageContext} />
+                  </div>
+                )
+                : <RenderBlockView key={block.id} block={block} toolsById={toolsById} messageContext={messageContext} />
             ))}
         </div>
 
         {childSessionId && (
           <button
-            className="mt-1 text-xs font-mono text-purple-600 underline hover:text-purple-800"
+            className="mt-1 text-xs font-mono text-[var(--duties-special)] underline hover:text-[var(--duties-special)]"
             onClick={() => useChatStore.getState().viewChildSession(childSessionId)}
           >
             {/* Why: dispatch_result payloads now carry the child session id. How:

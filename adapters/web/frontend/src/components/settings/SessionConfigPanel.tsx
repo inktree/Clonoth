@@ -11,7 +11,6 @@ import {
   clearSessionWorkspace,
   getActiveNode,
   getAppConfig,
-  getModelConfig,
   getNodes,
   getSessionProviderOverride,
   getSessionWorkspace,
@@ -20,10 +19,11 @@ import {
   updateSessionWorkspace,
 } from '../../api/supervisorClient';
 import { useChatStore } from '../../store/chatStore';
-import { useSettingsStore } from '../../store/settingsStore';
+import { newConversationEntryNodeId, sessionNodeFor, useSettingsStore } from '../../store/settingsStore';
 import { errorText, notify } from '../../store/toastStore';
 import { useViewStore } from '../../store/viewStore';
 import type { NodeDef } from '../../types';
+import { entryNodes } from '../../utils/entryNodes';
 import { Button } from '../common';
 
 interface SessionConfigPanelProps {
@@ -32,10 +32,14 @@ interface SessionConfigPanelProps {
 }
 
 interface SessionModelEdit {
-  provider: string;
+  channel: string;
   model: string;
-  base_url: string;
-  api_key: string;
+}
+
+const EMPTY_EDIT: SessionModelEdit = { channel: '', model: '' };
+
+function editFrom(override: Record<string, unknown> | null | undefined): SessionModelEdit {
+  return { channel: stringField(override, 'channel'), model: stringField(override, 'model') };
 }
 
 interface SessionWorkspaceEdit {
@@ -44,19 +48,7 @@ interface SessionWorkspaceEdit {
 }
 
 function getSwitchableNodes(allNodes: NodeDef[]): NodeDef[] {
-  // [2026-06-01] Reuse the modal's root-node filtering in embedded form.
-  // Why: users should see the same practical node list as before. How: hide system
-  // and command-review nodes, then prefer nodes that are not delegated children.
-  // Purpose: the compact picker stays useful without listing internal workers first.
-  const aiNodes = allNodes.filter(n =>
-    n.type === 'ai' && !n.id.startsWith('system.') && !n.id.startsWith('bootstrap.cmd'),
-  );
-  const delegated = new Set<string>();
-  for (const n of allNodes) {
-    for (const t of (n.delegate_targets || [])) delegated.add(t);
-  }
-  const roots = aiNodes.filter(n => !delegated.has(n.id));
-  return roots.length > 0 ? roots : aiNodes;
+  return entryNodes(allNodes);
 }
 
 function stringField(source: Record<string, unknown> | null | undefined, key: string): string {
@@ -97,9 +89,9 @@ function connectionDotClass(status: string): string {
   // means an unexpected disconnect. How: map open to green, transient states to
   // yellow, closed to red, and idle to a muted gray dot. Purpose: the panel avoids
   // false red warnings after successful turns or cancellations.
-  if (status === 'open') return 'bg-green-500';
-  if (status === 'connecting' || status === 'reconnecting') return 'bg-yellow-500';
-  if (status === 'closed') return 'bg-red-500';
+  if (status === 'open') return 'bg-[var(--duties-success)]';
+  if (status === 'connecting' || status === 'reconnecting') return 'bg-[var(--duties-warning)]';
+  if (status === 'closed') return 'bg-[var(--duties-danger)]';
   return 'bg-[var(--duties-tertiary)] opacity-40';
 }
 
@@ -137,37 +129,38 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
   const {
     adminToken,
     availableNodes,
-    activeNodeId,
-    activeNodeIsOverride,
-    defaultNodeId,
-    entryNodeId,
-    activeEffectiveModel,
-    activeEffectiveBaseUrl,
-    providerModels,
+    pendingEntryNodeId,
+    channels,
     sessionProviderOverride,
-    setActiveNode,
+    setSessionNode,
+    setPendingEntryNodeId,
     setAvailableNodes,
-    setGlobalConfig,
-    setModelConfig,
+    setChannelConfig,
     setSessionProviderOverride,
     setPendingProviderOverride,
   } = useSettingsStore();
-  const registeredProviders = Object.keys(providerModels);
   const setSettingsTab = useViewStore(state => state.setSettingsTab);
 
   const [nodeSaving, setNodeSaving] = useState(false);
   const [modelSaving, setModelSaving] = useState(false);
-  const [apiKeyPresent, setApiKeyPresent] = useState(false);
-  const [edit, setEdit] = useState<SessionModelEdit>({ provider: '', model: '', base_url: '', api_key: '' });
+  const [edit, setEdit] = useState<SessionModelEdit>(EMPTY_EDIT);
   const [sessionWorkspace, setSessionWorkspace] = useState<{ name?: string; path?: string | null } | null>(null);
   const [wsEdit, setWsEdit] = useState<SessionWorkspaceEdit>({ name: '', path: '' });
   const [wsSaving, setWsSaving] = useState(false);
   const connectionStatus = useChatStore((state) => state.connectionStatus);
 
   const switchableNodes = useMemo(() => getSwitchableNodes(availableNodes), [availableNodes]);
-  const displayNodeId = activeNodeId || entryNodeId || defaultNodeId;
+  // 有会话：只展示这个会话的节点（按会话取，不会拿到上一个会话的值）；
+  // 没有会话（欢迎页）：展示并编辑新会话的入口。
+  const sessionNode = useSettingsStore((state) => sessionNodeFor(state, sid));
+  const newEntryNodeId = useSettingsStore(newConversationEntryNodeId);
+  const displayNodeId = sid ? sessionNode?.nodeId || '' : newEntryNodeId;
+  const nodeIsOverride = sid ? Boolean(sessionNode?.isOverride) : Boolean(pendingEntryNodeId);
+  const selectedOverrideNodeId = sid ? (sessionNode?.isOverride ? sessionNode.nodeId : '') : pendingEntryNodeId;
   const activeNode = availableNodes.find(n => n.id === displayNodeId);
   // 后端 /active_node 返回已解析结果；前端只展示，不再自行推导 fallback。
+  const activeEffectiveModel = sessionNode?.effectiveModel || '';
+  const activeEffectiveBaseUrl = sessionNode?.effectiveBaseUrl || '';
   const effectiveModel = activeEffectiveModel || '（默认）';
   const effectiveBaseUrl = activeEffectiveBaseUrl || '（默认）';
   const effectiveModelSourceLabel = activeEffectiveModel ? '（后端解析）' : '（默认）';
@@ -184,7 +177,7 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
     if (sid) {
       setSessionProviderOverride(null);
       getActiveNode(sid)
-        .then(r => setActiveNode(r.node_id, r.is_override, r.default_node_id, {
+        .then(r => setSessionNode(sid, r.node_id, r.is_override, r.default_node_id, {
           provider: r.effective_provider || '',
           model: r.effective_model || '',
           baseUrl: r.effective_base_url || '',
@@ -192,7 +185,7 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
         .catch(() => {});
     }
     getAppConfig()
-      .then(r => setGlobalConfig(r.openai?.model || '', r.openai?.base_url || '', r.provider_models || {}))
+      .then(r => setChannelConfig(r.channels || []))
       .catch(() => {});
     if (adminToken) {
       if (availableNodes.length === 0) {
@@ -200,27 +193,15 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
           .then(nodes => setAvailableNodes(nodes.filter((n: NodeDef) => n.type === 'ai' && !n.id.startsWith('system.'))))
           .catch(() => {});
       }
-      getModelConfig(adminToken)
-        .then(cfg => {
-          setModelConfig(cfg);
-          setApiKeyPresent(Boolean(cfg.api_key_present));
-        })
-        .catch(() => {});
       if (sid) {
         getSessionProviderOverride(sid, adminToken)
           .then(override => {
             setSessionProviderOverride(override);
-            setEdit({
-              provider: stringField(override, 'provider') || stringField(override, 'provider_type'),
-              model: stringField(override, 'model'),
-              base_url: stringField(override, 'base_url'),
-              api_key: '',
-            });
-            setApiKeyPresent(Boolean(override.api_key));
+            setEdit(editFrom(override));
           })
           .catch(() => {
             setSessionProviderOverride(null);
-            setEdit({ provider: '', model: '', base_url: '', api_key: '' });
+            setEdit(EMPTY_EDIT);
           });
         getSessionWorkspace(sid, adminToken)
           .then(ws => {
@@ -236,16 +217,10 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
         // (if any) so reopening the modal shows the previous selection.
         const pending = useSettingsStore.getState().pendingProviderOverride;
         setSessionProviderOverride(pending);
-        setEdit({
-          provider: stringField(pending, 'provider') || stringField(pending, 'provider_type'),
-          model: stringField(pending, 'model'),
-          base_url: stringField(pending, 'base_url'),
-          api_key: '',
-        });
-        setApiKeyPresent(Boolean(pending?.api_key));
+        setEdit(editFrom(pending));
       }
     }
-  }, [adminToken, availableNodes.length, setActiveNode, setAvailableNodes, setGlobalConfig, setModelConfig, setSessionProviderOverride, sid]);
+  }, [adminToken, availableNodes.length, setSessionNode, setAvailableNodes, setChannelConfig, setSessionProviderOverride, sid]);
 
   const handleCopySessionId = async () => {
     if (!sid) return;
@@ -259,7 +234,7 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
 
   const handleSwitchNode = async (targetId: string) => {
     if (!sid) {
-      setActiveNode(targetId, Boolean(targetId), defaultNodeId || '', undefined);
+      setPendingEntryNodeId(targetId);
       notify.success('节点已为下一条消息保存');
       return;
     }
@@ -267,7 +242,7 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
     try {
       const result = await switchNode(sid, targetId);
       if (result?.ok) {
-        setActiveNode(result.target_node_id, result.is_override, result.default_node_id || '', {
+        setSessionNode(sid, result.target_node_id, result.is_override, result.default_node_id || '', {
           provider: result.effective_provider || '',
           model: result.effective_model || '',
           baseUrl: result.effective_base_url || '',
@@ -288,11 +263,10 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
       // [2026-06-16] Welcome page: no session yet. Store the override locally;
       // it will be applied via postInbound when the first message creates a session.
       const next: Record<string, unknown> = {};
-      for (const key of ['provider', 'model', 'base_url'] as const) {
+      for (const key of ['channel', 'model'] as const) {
         const value = edit[key].trim();
         if (value) next[key] = value;
       }
-      if (edit.api_key.trim()) next.api_key = edit.api_key.trim();
       setPendingProviderOverride(next);
       setSessionProviderOverride(next);
       notify.success('模型已为下一条消息保存');
@@ -302,25 +276,18 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
 
     setModelSaving(true);
     try {
-      const next = { ...(sessionProviderOverride || {}) } as Record<string, unknown>;
-      for (const key of ['provider', 'model', 'base_url'] as const) {
+      // A session override is a scheme + model; older provider/base_url/api_key fields are dropped.
+      const next: Record<string, unknown> = {};
+      for (const key of ['channel', 'model'] as const) {
         const value = edit[key].trim();
         if (value) next[key] = value;
-        else delete next[key];
       }
-      if (edit.api_key.trim()) next.api_key = edit.api_key.trim();
 
       const saved = await updateSessionProviderOverride(sid, adminToken, next);
       setSessionProviderOverride(saved);
-      setEdit({
-        provider: stringField(saved, 'provider') || stringField(saved, 'provider_type'),
-        model: stringField(saved, 'model'),
-        base_url: stringField(saved, 'base_url'),
-        api_key: '',
-      });
-      setApiKeyPresent(Boolean(saved.api_key));
+      setEdit(editFrom(saved));
       const active = await getActiveNode(sid);
-      setActiveNode(active.node_id, active.is_override, active.default_node_id, {
+      setSessionNode(sid, active.node_id, active.is_override, active.default_node_id, {
         provider: active.effective_provider || '',
         model: active.effective_model || '',
         baseUrl: active.effective_base_url || '',
@@ -384,8 +351,7 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
       // [2026-06-16] Welcome page: clear the pending override.
       setPendingProviderOverride(null);
       setSessionProviderOverride(null);
-      setEdit({ provider: '', model: '', base_url: '', api_key: '' });
-      setApiKeyPresent(false);
+      setEdit(EMPTY_EDIT);
       notify.success('会话模型覆盖已清除');
       return;
     }
@@ -395,10 +361,9 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
     try {
       const cleared = await clearSessionProviderOverride(sid, adminToken);
       setSessionProviderOverride(cleared);
-      setEdit({ provider: '', model: '', base_url: '', api_key: '' });
-      setApiKeyPresent(false);
+      setEdit(EMPTY_EDIT);
       const active = await getActiveNode(sid);
-      setActiveNode(active.node_id, active.is_override, active.default_node_id, {
+      setSessionNode(sid, active.node_id, active.is_override, active.default_node_id, {
         provider: active.effective_provider || '',
         model: active.effective_model || '',
         baseUrl: active.effective_base_url || '',
@@ -468,14 +433,14 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
               <p className="mt-0.5 truncate font-mono text-[0.6rem] text-[var(--duties-tertiary)]">{displayNodeId || '（未设置）'}</p>
             </div>
             <span className="flex-shrink-0 font-mono text-[0.55rem] uppercase tracking-[0.12em] text-[var(--duties-tertiary)]">
-              {activeNodeIsOverride ? '覆盖' : '默认'}
+              {nodeIsOverride ? '覆盖' : '默认'}
             </span>
           </div>
           <select
             className="mb-2 w-full border border-[var(--duties-border)] bg-[var(--duties-bg)] px-2 py-1.5 font-mono text-[0.65rem] text-[var(--duties-text)] outline-none focus:border-[var(--duties-text)]"
             disabled={nodeSaving}
             onChange={e => handleSwitchNode(e.target.value)}
-            value={activeNodeIsOverride ? activeNodeId : ''}
+            value={selectedOverrideNodeId}
           >
             <option value="">使用默认节点</option>
             {switchableNodes.map(n => (
@@ -502,49 +467,35 @@ export const SessionConfigPanel = ({ sessionId, focus = 'default' }: SessionConf
             </span>
           </div>
 
-          <label className="mb-1 block text-[0.62rem] text-[var(--duties-secondary)]">供应商（渠道）</label>
+          <label className="mb-1 block text-[0.62rem] text-[var(--duties-secondary)]">渠道</label>
           <select
             className="mb-2 w-full border border-[var(--duties-border)] bg-[var(--duties-bg)] px-2 py-1.5 font-mono text-[0.65rem] text-[var(--duties-text)] outline-none focus:border-[var(--duties-text)]"
-            onChange={e => setEdit(p => ({ ...p, provider: e.target.value }))}
-            value={edit.provider}
+            onChange={e => setEdit(p => ({ ...p, channel: e.target.value }))}
+            value={edit.channel}
           >
-            <option value="">默认（继承全局）</option>
-            {registeredProviders.map(name => (
-              <option key={name} value={name}>
-                {name}{providerModels[name] ? ` — ${providerModels[name]}` : ''}
+            <option value="">默认（节点设置 / 主模型）</option>
+            {channels.map(c => (
+              <option key={c.id} value={c.id}>
+                {c.name}{c.model ? ` — ${c.model}` : ''}
               </option>
             ))}
+            {edit.channel && !channels.some(c => c.id === edit.channel) && (
+              <option value={edit.channel}>{edit.channel}（不存在）</option>
+            )}
           </select>
 
           <label className="mb-1 block text-[0.62rem] text-[var(--duties-secondary)]">模型</label>
           <input
             className="mb-2 w-full border border-[var(--duties-border)] bg-transparent px-2 py-1.5 font-mono text-[0.65rem] text-[var(--duties-text)] outline-none focus:border-[var(--duties-text)]"
             onChange={e => setEdit(p => ({ ...p, model: e.target.value }))}
-            placeholder={activeEffectiveModel || '继承的模型'}
+            placeholder={activeEffectiveModel || '留空使用渠道的模型'}
             value={edit.model}
           />
 
-          <label className="mb-1 block text-[0.62rem] text-[var(--duties-secondary)]">基础 URL</label>
-          <input
-            className="mb-2 w-full border border-[var(--duties-border)] bg-transparent px-2 py-1.5 font-mono text-[0.65rem] text-[var(--duties-text)] outline-none focus:border-[var(--duties-text)]"
-            onChange={e => setEdit(p => ({ ...p, base_url: e.target.value }))}
-            placeholder={'继承的基础 URL'}
-            value={edit.base_url}
-          />
-
-          <label className="mb-1 block text-[0.62rem] text-[var(--duties-secondary)]">API 密钥 {apiKeyPresent ? '（已设置）' : '（可选）'}</label>
-          <input
-            className="mb-2 w-full border border-[var(--duties-border)] bg-transparent px-2 py-1.5 font-mono text-[0.65rem] text-[var(--duties-text)] outline-none focus:border-[var(--duties-text)]"
-            onChange={e => setEdit(p => ({ ...p, api_key: e.target.value }))}
-            placeholder="留空以保留当前值"
-            type="password"
-            value={edit.api_key}
-          />
-
           {/* Save/Clear only visible when user has modified something */}
-          {(edit.provider.trim() !== '' || edit.model.trim() !== '' || edit.base_url.trim() !== '' || edit.api_key.trim() !== '' || hasSessionOverride) && (
+          {(edit.channel.trim() !== '' || edit.model.trim() !== '' || hasSessionOverride) && (
             <div className="flex gap-2">
-              <Button className="h-8 flex-1 px-2 text-[0.55rem]" disabled={modelSaving || (!edit.provider.trim() && !edit.model.trim() && !edit.base_url.trim() && !edit.api_key.trim())} onClick={handleSaveModel} variant="primary">
+              <Button className="h-8 flex-1 px-2 text-[0.55rem]" disabled={modelSaving || (!edit.channel.trim() && !edit.model.trim())} onClick={handleSaveModel} variant="primary">
                 {modelSaving ? '保存中…' : '保存'}
               </Button>
               {hasSessionOverride && (

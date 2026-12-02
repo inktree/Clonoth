@@ -9,6 +9,7 @@ from engine.attachments import build_multimodal_content
 from .result import hook_result
 from engine.inference.message_assembly import rebuild_dynamic_context
 from engine.protocol import ACTION_CANCELLED, ACTION_PREEMPTED, TaskAction
+from engine.prompt_segments import whole
 
 
 # Why: the built-in loader discovers handlers from per-file metadata.
@@ -46,6 +47,32 @@ def is_user_entry_task(ls: Any) -> bool:
 def is_preempt_deferred_for_output_reject(ls: Any) -> bool:
     """Return whether this run is repairing an output_rejected draft."""
     return bool((ls.plugin_data.get("preempt") or {}).get("defer_for_output_reject"))
+
+
+async def yield_reply_to_pending_message(ls: Any) -> bool:
+    """An entry task's reply that is not delivered yet yields to user input that arrived meanwhile.
+
+    The reply's request is voided (``llm_request_aborted``, reason ``preempt``); the next
+    ``before_step`` injects the pending message and the model answers all of it in one
+    reply. Without this, input that lands while the final text is being generated is
+    accepted by the supervisor but never read, because the task finishes with the old
+    reply. A message-less (soft) preempt never discards a finished reply.
+    """
+    if is_preempt_deferred_for_output_reject(ls):
+        return False
+    if ls.preempt_inject_info is None:
+        info = await ls.rctx.check_preempted()
+        if info.get("preempted") and info.get("message"):
+            ls.preempt_inject_info = info
+    if ls.preempt_inject_info is None:
+        return False
+    await ls.rctx.emit_event("llm_request_aborted", {
+        "node_id": ls.node.id,
+        "task_id": ls.rctx.task_id,
+        "llm_request_id": ls.rctx.current_llm_request_id,
+        "reason": "preempt",
+    })
+    return True
 
 
 class PreemptChecker:
@@ -122,11 +149,13 @@ class PreemptChecker:
             return None
 
         terminal_name = str(terminal_call.name or "finish").strip() or "finish"
-        if (
+        # An entry task's final reply is delivered as is, unless user input is waiting.
+        entry_reply = (
             terminal_name == "finish"
             and is_user_entry_task(ls)
-            and str((terminal_call.arguments or {}).get("text") or "").strip()
-        ):
+            and bool(str((terminal_call.arguments or {}).get("text") or "").strip())
+        )
+        if entry_reply and not await yield_reply_to_pending_message(ls):
             return None
 
         # [Preempt V3 需求2] 终止工具执行前的最终 preempt 检查
@@ -155,7 +184,10 @@ class PreemptChecker:
             )
             _intercept_msg = ls.formatter.format_tool_result(
                 _finish_parsed,
-                "\u26a0\ufe0f Preempted: new user input received. Task continues.",
+                "\u26a0\ufe0f Not delivered: new user input arrived before this reply was sent. "
+                "Reply once, covering all user messages."
+                if entry_reply
+                else "\u26a0\ufe0f Preempted: new user input received. Task continues.",
             )
             # Persist the intercepted ACK so restored history retains the same
             # assistant/tool-result pairing and provider cache prefix.
@@ -234,7 +266,7 @@ async def _inject_preempt_message(ctx: Any, ls: Any) -> None:
         _in_mem_meta["source_task_id"] = _cur_tid
     if new_attachments:
         _in_mem_meta["attachments"] = list(new_attachments)
-        ls.messages.append({
+        ls.messages.append(whole({
             "role": "user",
             "content": build_multimodal_content(
                 new_instruction,
@@ -243,14 +275,14 @@ async def _inject_preempt_message(ctx: Any, ls: Any) -> None:
             ),
             "message_type": "user_input",
             "_meta": _in_mem_meta,
-        })
+        }, "turn_input", label="插话输入", owner="preempt", ref={"attachment": True}))
     else:
-        ls.messages.append({
+        ls.messages.append(whole({
             "role": "user",
             "content": new_instruction,
             "message_type": "user_input",
             "_meta": _in_mem_meta,
-        })
+        }, "turn_input", label="插话输入", owner="preempt"))
 
     # [Fork/Merge 2026-05-12] Persist the injected preempt user message to ConversationStore.
     # Why: before this hook was extracted, preempt injection only mutated the in-memory prompt,
@@ -311,11 +343,11 @@ async def _inject_preempt_message(ctx: Any, ls: Any) -> None:
         node=ls.node,
         runtime_cfg=ls.runtime_cfg,
         instruction=new_instruction,
-        is_block_mode=ls.is_block_mode,
         system_prompt=ls.system_prompt,
         session_id=ls.rctx.session_id or "",
         workspace_name=ls.rctx.workspace_name or "",
         task_context=ls.rctx.task_context,
+        workspace=ls.rctx.workspace,
     )
 
     # [2026-09-13] 携带实际消费内容：注入到清空之间并发追加的消息不会被误删。

@@ -1,0 +1,28 @@
+id: draw.novelai_planner
+type: ai
+name: "NovelAI 绘图分析与生成"
+description: "绘图场景规划节点：由 plugins/draw/agent 在 before_prompt_build 钩子接管，组装规划消息链 → 模型调用 submit_scene_plan → 编译 NovelAI 请求并生成图片 → 直接 finish。"
+
+# 用哪个渠道方案/模型：主设置 → 节点模型（data/config.yaml node_models），默认是迁移生成的「绘图分析」方案。
+
+# 面板“场景 Agent”页的当前预设选了渠道方案时，规划改用那个方案；没选时用本节点的渠道。
+# 工具协议由场景 Agent 预设的 tool_mode 决定（native / text；还没有预设时取 settings.yaml 的 planner.tool_protocol），
+# 此处 tool_mode 只影响引擎常规循环；agent 接管后不会走常规循环。
+tool_mode: json
+output_mode: hybrid
+
+# [2026-08-01] 节点模型不支持视觉，收到带 image_url 的多模态消息会 400 报错。
+# 开启后引擎在调用 provider 前自动剥离所有图片内容块，只保留文字。
+strip_images: true
+
+# agent 在规划阶段允许模型调用的自定义工具（submit_scene_plan 为内置协议工具，不在此列）。
+tool_access:
+  mode: allowlist
+  allow:
+    - search_web
+    - nai_edit
+
+skills:
+  mode: none
+
+# 仅作兜底：若 plugins/draw 未加载、钩子未接管，模型看到的提示词。

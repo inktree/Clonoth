@@ -1,0 +1,16 @@
+id: draw.novelai_planner
+name: NovelAI 绘图规划
+target: draw.planner
+entries:
+- slot: draw.stage.setup
+  fragments:
+    opening: novelai/top-system
+- slot: draw.stage.materials
+  fragments:
+    content: novelai/content
+- slot: draw.stage.guide
+  fragments:
+    guide: novelai/tag-guide
+    guide_v5: novelai/tag-guide-v5
+    rules: novelai/scene-rules
+- slot: draw.approval

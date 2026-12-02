@@ -100,7 +100,6 @@ class _LoopState:
     # ---- 消息与工具 ----
     messages: list[dict[str, Any]]
     system_prompt: list[dict[str, Any]]
-    is_block_mode: bool
     openai_tools: list[dict[str, Any]]
     history: list[dict[str, Any]]
 
@@ -113,6 +112,7 @@ class _LoopState:
     compact_keep_recent: int = 6
     compacted: bool = False
     last_prompt_tokens: int | None = None
+    last_context: dict | None = None  # engine.context_window 本次请求的 {est, folded, scope}，写入 assistant _meta.context
     last_usage: dict | None = None  # 最近一次 LLM resp.usage，用于写入 assistant 消息 meta
 
     # ---- LLM 重试 ----
@@ -120,6 +120,19 @@ class _LoopState:
     retry_initial_delay: float = 1.0
     retry_max_delay: float = 30.0
     retry_backoff: float = 2.0
+    retry_max_wait: float = 60.0
+    # engine.channel_cooldown store (None = engine.cooldown.enabled false).
+    cooldowns: Any = None
+    # engine.inference.call_deadline limits, seconds (0 = off).
+    first_output_timeout: float = 180.0
+    stream_stall_timeout: float = 120.0
+    chat_response_timeout: float = 300.0
+    # engine.llm_audit writer; None when engine.audit.mode is off.
+    audit: Any = None
+    # Request id of the attempt a fallback replacement call replaces (audit link).
+    replaces_request_id: str = ""
+    # Why that replacement call was made (call_provider reason); audit replace_reason.
+    replace_reason: str = ""
     plaintext_retry_count: int = 0
     plaintext_retry_max: int = 2
 
@@ -132,7 +145,9 @@ class _LoopState:
     _reasoning_started_iso: str = ""
     _reasoning_ended_iso: str = ""
     _cache_warm_fork: bool = False
-    _reactive_compact_done: bool = False
+    _context_tightened: bool = False  # TOO_LONG 后已收紧请求上限（每任务一次）
+    # Thought signatures were stripped after a bad_signature failure (once per task).
+    _signatures_stripped: bool = False
 
     # ---- 工具格式 ----
     formatter: ToolFormatter | None = None
@@ -203,7 +218,6 @@ def _build_loop_state(
     streaming: bool,
     messages: list[dict[str, Any]],
     system_prompt: list[dict[str, Any]],
-    is_block_mode: bool,
     openai_tools: list[dict[str, Any]],
     history: list[dict[str, Any]],
     collected_attachments: list[dict[str, Any]],
@@ -220,7 +234,11 @@ def _build_loop_state(
     Purpose: the entry function states its inputs, not its config plumbing.
     """
     from clonoth_runtime import get_int, get_float
+    from ..channel_cooldown import ChannelCooldowns
+    from ..context_window.meter import context_policy
+    from ..llm_audit import LlmAudit
 
+    policy = context_policy(runtime_cfg)
     return _LoopState(
         rctx=rctx,
         node=node,
@@ -232,7 +250,6 @@ def _build_loop_state(
         streaming=streaming,
         messages=messages,
         system_prompt=system_prompt,
-        is_block_mode=is_block_mode,
         openai_tools=openai_tools,
         history=history,
         collected_attachments=collected_attachments,
@@ -240,14 +257,20 @@ def _build_loop_state(
         formatter=formatter,
         allowed_real_tools=allowed_real_tools,
         allowed_pseudo_tools=allowed_pseudo_tools,
-        compact_threshold=get_int(runtime_cfg, "engine.compact.threshold_tokens", 100_000, min_value=0),
-        compact_keep_recent=get_int(runtime_cfg, "engine.compact.keep_recent", 6, min_value=2, max_value=50),
+        compact_threshold=policy.compact_threshold,
+        compact_keep_recent=policy.compact_keep_recent,
         compacted=False,
         last_prompt_tokens=None,
         retry_max=get_int(runtime_cfg, "engine.retry.max_retries", 3, min_value=0, max_value=10),
         retry_initial_delay=get_float(runtime_cfg, "engine.retry.initial_delay_sec", 1.0, min_value=0.1, max_value=60.0),
         retry_max_delay=get_float(runtime_cfg, "engine.retry.max_delay_sec", 30.0, min_value=1.0, max_value=300.0),
         retry_backoff=get_float(runtime_cfg, "engine.retry.backoff_multiplier", 2.0, min_value=1.0, max_value=10.0),
+        retry_max_wait=get_float(runtime_cfg, "engine.retry.max_wait_sec", 60.0, min_value=0.0, max_value=3600.0),
+        cooldowns=ChannelCooldowns.from_config(rctx.workspace_root, runtime_cfg),
+        audit=LlmAudit.from_config(rctx.workspace_root, runtime_cfg),
+        first_output_timeout=get_float(runtime_cfg, "engine.llm.first_output_timeout_sec", 180.0, min_value=0.0),
+        stream_stall_timeout=get_float(runtime_cfg, "engine.llm.stream_stall_timeout_sec", 120.0, min_value=0.0),
+        chat_response_timeout=get_float(runtime_cfg, "engine.llm.chat_response_timeout_sec", 300.0, min_value=0.0),
         plaintext_retry_count=0,
         # 改动：plaintext retry 默认值从 2 → 3，与 retry_max（LLM 报错重试）对齐，
         # 给模型更多机会自行修正未调 finish 的问题。

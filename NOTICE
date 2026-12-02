@@ -1,0 +1,22 @@
+Clonoth
+Copyright (c) Clonoth contributors
+
+This product includes software derived from LittleWhiteBox (小白X),
+a SillyTavern extension by biex, licensed under the Apache License, Version 2.0.
+Copyright 2025 biex
+https://www.apache.org/licenses/LICENSE-2.0
+
+Based on LittleWhiteBox by biex. The following parts of this repository are
+ported or adapted from LittleWhiteBox `modules/draw/`:
+
+- plugins/draw/planner/        (scene-plan contract, tool schema, handoff, frame, assembly)
+- plugins/draw/agent/          (planner runtime and retry/correction loop)
+- plugins/draw/backends/novelai.py (character prompt assembly and NovelAI V4.5 request compilation)
+- config/prompts/fragments/novelai/top-system.example.md   (opening.md)
+- config/prompts/fragments/novelai/tag-guide.example.md    (TAG编写指南-V4.5.md)
+- config/prompts/fragments/novelai/scene-rules.example.md  (scene-rules.md)
+
+tests/data/sillytavern/openai-default.json is trimmed from the default Chat Completion
+preset shipped with SillyTavern 1.19.0 (default/content/presets/openai/Default.json),
+licensed under the GNU Affero General Public License v3.0.
+https://github.com/SillyTavern/SillyTavern

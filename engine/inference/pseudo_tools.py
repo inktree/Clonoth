@@ -7,6 +7,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
+from engine.faces.tool_visibility import tool_visibility_registry
+
 if TYPE_CHECKING:
     from ..node import Node
 
@@ -26,6 +28,8 @@ _PSEUDO_TOOL_NAMES = frozenset({
     "spawn_worker",
     "manage_workers",
     "dispatch_to",
+    "read_tool_result",
+    "tool_help",
 })
 
 DISPATCH_TOOL_PREFIX = "dispatch_to_"
@@ -38,6 +42,16 @@ def _is_pseudo_tool_name(name: str) -> bool:
         tool_name.startswith(DISPATCH_TOOL_PREFIX)
         and bool(tool_name[len(DISPATCH_TOOL_PREFIX):].strip())
     )
+
+
+def control_tool_enabled(node: Any, name: str) -> bool:
+    """Node yaml ``control_tools``: "all" (default), "none", or a list of names."""
+    raw = getattr(node, "control_tools", "all")
+    if isinstance(raw, str):
+        return raw.strip().lower() != "none"
+    if isinstance(raw, list):
+        return name in {str(x).strip() for x in raw if isinstance(x, str)}
+    return True
 
 
 def allowed_pseudo_names(openai_tools: list[dict], node: Any = None) -> set[str]:
@@ -283,6 +297,10 @@ def refresh_dispatch_to_spec(ls: Any) -> bool:
     raw_targets = [str(t).strip() for t in (fresh_node.delegate_targets or []) if str(t).strip()]
     valid_targets = [t for t in raw_targets if load_node(ws_root, t) is not None]
     targets = valid_targets if (valid_targets or not raw_targets) else raw_targets
+    # Visibility filters apply to refreshed targets too, otherwise a hidden
+    # target would reappear after the first real tool call.
+    _, hidden_targets = tool_visibility_registry.hidden(node, ws_root)
+    targets = [t for t in targets if t not in hidden_targets]
     node.delegate_targets = targets
     existing_idx = next(
         (index for index, spec in enumerate(ls.openai_tools) if spec["function"]["name"] == "dispatch_to"),
@@ -942,6 +960,23 @@ def _filter_tool_specs(node: "Node", all_specs: list[dict[str, Any]]) -> list[di
     return filtered
 
 
+def _node_tool_specs(registry: Any, node: "Node", workspace_root: Path | str | None) -> tuple[list[dict], set[str]]:
+    """The node's real tools (allow/deny, action pruning, tool_visibility) and hidden dispatch targets."""
+    tool_specs = _filter_tool_specs(node, registry.list_specs())
+    # Runtime availability (tool_visibility face): hidden tools leave both the
+    # model-visible list and the authorized set; hidden targets leave dispatch_to.
+    hidden_tools, hidden_targets = tool_visibility_registry.hidden(node, workspace_root)
+    if hidden_tools:
+        tool_specs = [s for s in tool_specs if s.get("name") not in hidden_tools]
+    return tool_specs, hidden_targets
+
+
+def node_full_tools(registry: Any, node: "Node", workspace_root: Path | str | None) -> list[dict]:
+    """Full OpenAI-format definitions of the node's real tools (what tool_help may return)."""
+    tool_specs, _ = _node_tool_specs(registry, node, workspace_root)
+    return _to_openai_tools(tool_specs) if tool_specs else []
+
+
 def build_node_tool_specs(
     *,
     registry: Any,
@@ -950,9 +985,13 @@ def build_node_tool_specs(
     switch_info: list[dict[str, str]] | None = None,
     task_context: dict[str, Any] | None = None,
     has_active_children: bool = False,
+    workspace_root: Path | str | None = None,
+    runtime_cfg: dict[str, Any] | None = None,
 ) -> tuple[set[str], list[dict]]:
     """Build the model-visible tool list and the allowed real-tool name set."""
-    tool_specs = _filter_tool_specs(node, registry.list_specs())
+    from engine.context_window import tool_catalog
+
+    tool_specs, hidden_targets = _node_tool_specs(registry, node, workspace_root)
     allowed = {s.get("name") for s in tool_specs if s.get("name")}
     # Authorize legacy alias names whenever their consolidated tool is allowed
     for leg_name, cons_name in _LEGACY_TO_CONSOLIDATED.items():
@@ -960,23 +999,21 @@ def build_node_tool_specs(
             allowed.add(leg_name)
     openai_tools = _to_openai_tools(tool_specs) if tool_specs else []
 
-    _ct_raw = getattr(node, "control_tools", "all")
-    if isinstance(_ct_raw, str):
-        _ct_none = _ct_raw.strip().lower() == "none"
-        _ct_allow: set[str] | None = None
-    elif isinstance(_ct_raw, list):
-        _ct_none = False
-        _ct_allow = {str(x).strip() for x in _ct_raw if isinstance(x, str)}
-    else:
-        _ct_none = False
-        _ct_allow = None
-
     def _ctl(name: str) -> bool:
-        if _ct_none:
-            return False
-        return _ct_allow is None or name in _ct_allow
+        return control_tool_enabled(node, name)
 
-    delegate_targets = [str(t).strip() for t in list(node.delegate_targets or []) if str(t).strip()]
+    # Skeleton schemas need tool_help to recover the full definitions.
+    if _ctl("tool_help"):
+        openai_tools, _folded = tool_catalog.apply_catalog(
+            node, runtime_cfg, openai_tools, {s["name"]: str(s.get("source") or "") for s in tool_specs},
+        )
+        if _folded:
+            openai_tools.append(tool_catalog.tool_spec())
+
+    delegate_targets = [
+        str(t).strip() for t in list(node.delegate_targets or [])
+        if str(t).strip() and str(t).strip() not in hidden_targets
+    ]
     if delegate_targets and _ctl("dispatch_to"):
         # Register a single unified dispatch_to tool with dynamic node descriptions and target enum.
         openai_tools.append(_dispatch_to_spec(delegate_targets, downstream_info))

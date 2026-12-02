@@ -20,6 +20,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from clonoth_fs import atomic_write_json
+
 
 _BASE_DIR = Path("data") / "node_contexts"
 
@@ -42,6 +44,20 @@ def _resolve_ref(workspace_root: Path, context_ref: str) -> Path:
     return p
 
 
+def write_snapshot_file(path: Path, snapshot: dict[str, Any]) -> None:
+    """消息快照落盘的唯一入口（node_contexts 与 cache-warm fork 临时快照）。
+
+    提示词来源段 _segments 是拼装时可重新产出的派生数据，在这里去掉；恢复方用
+    engine.prompt_segments.restore_segments 按结构补登。
+    """
+    from engine.prompt_segments import without_segments
+
+    payload = dict(snapshot or {})
+    if isinstance(payload.get("messages"), list):
+        payload["messages"] = without_segments(payload["messages"])
+    atomic_write_json(path, payload, indent=2)
+
+
 def save_context_snapshot(
     workspace_root: Path,
     session_id: str,
@@ -50,13 +66,11 @@ def save_context_snapshot(
     context_id: str = "",
 ) -> str:
     cid = (context_id or "").strip() or new_context_id()
-    d = _base_dir(workspace_root) / str(session_id or "unknown")
-    d.mkdir(parents=True, exist_ok=True)
-    p = d / f"{cid}.json"
+    p = _base_dir(workspace_root) / str(session_id or "unknown") / f"{cid}.json"
     payload = dict(snapshot or {})
     payload.setdefault("version", 1)
     payload.setdefault("context_id", cid)
-    p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_snapshot_file(p, payload)
     return p.relative_to(workspace_root).as_posix()
 
 
@@ -64,8 +78,7 @@ def write_context_snapshot(workspace_root: Path, context_ref: str, snapshot: dic
     p = _resolve_ref(workspace_root, context_ref)
     payload = dict(snapshot or {})
     payload.setdefault("version", 1)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_snapshot_file(p, payload)
     return p.relative_to(workspace_root).as_posix()
 
 

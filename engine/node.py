@@ -5,12 +5,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from clonoth_runtime import load_yaml_dict, load_runtime_config, resolve_env_ref
-from providers import registry as provider_registry
+from clonoth_runtime import load_yaml_dict, load_runtime_config
 
 from engine.faces.nodes import declared_node
+from engine.prompt_presets import MIGRATE_HINT
 
 logger = logging.getLogger(__name__)
+
+
+class NodeConfigError(ValueError):
+    """节点声明不合法且必须由人处理（例如仍含已删除的 prompt 字段）。"""
 
 
 @dataclass
@@ -38,10 +42,8 @@ class Node:
     type: str  # "ai" | "tool" | "script"
     name: str = ""
     description: str = ""
-    model: str = ""          # 模型名称，空 = 使用全局默认
-    api_key: str = ""        # 可选独立 API key（支持 $ENV{} 语法）
-    base_url: str = ""       # 可选独立 base URL（支持 $ENV{} 语法）
-    prompt: str | list = ""  # system prompt：字符串模式或 block 列表模式
+    # 绑定的提示词预设 id（config/prompts/<id>.yaml）；空 = 与节点同 id 的预设。
+    preset: str = ""
     # [AutoC 2026-06-09] Why: script nodes need deterministic inline Python without invoking an LLM.
     # How: store the YAML script body verbatim and keep execution timeout on the node model.
     # Purpose: runner can execute type=script nodes directly while preserving existing AI node fields.
@@ -60,9 +62,7 @@ class Node:
     # How: 节点 YAML 可配置 output 为目标 node_id 或 __source__，load_node 只解析并保留原始声明。
     # Purpose: 让节点保持纯处理单元，后续路由统一由 Supervisor 决定。
     output: str = ""
-    # [provider-registry 2026-05-03] provider 是 registry key，空字符串表示使用默认 provider。
-    # 原因：provider 列表已插件化；做法：不在类型注释中列死内置名称；目的：新增 provider 无需改 Node 定义。
-    provider: str = ""
+    # 节点用哪个渠道方案/模型存在 data/config.yaml node_models（clonoth_channels.node_channel）。
     provider_options: dict = field(default_factory=dict)  # 透传给 provider 的参数（thinking/reasoning 等）
     delegate_targets: list[str] = field(default_factory=list)
     # [2026-05-27] persistent 标记：声明该节点为持久节点。
@@ -78,6 +78,10 @@ class Node:
     # "none"（全部不注入）/ 名称列表（只注入列出的）。Purpose: 插件声明的极简节点
     # 不再被框架强行塞入控制面工具。
     control_tools: Any = "all"
+    # tool_catalog: "" = follow engine.tool_catalog.mode; else off|auto|on.
+    # tool_catalog_expand: tools always sent with their full schema.
+    tool_catalog: str = ""
+    tool_catalog_expand: list[str] = field(default_factory=list)
     # [2026-05-27] extra: 收集节点 yaml 中 core 不认识的字段，供插件层零 IO 读取。
     # 为什么：memory_book 等插件业务配置不应定义在 Node dataclass 上，
     # 但插件每次从 yaml 文件读取也浪费 IO。
@@ -104,8 +108,7 @@ def load_node(workspace_root: Path, node_id: str) -> Node | None:
     _usr_path = workspace_root / "config" / "nodes" / f"{nid}.yaml"
     _local_path = _usr_path.with_name(f"{nid}.local.yaml")
     _builtin_path = workspace_root / "engine" / "builtin" / "nodes" / f"{nid}.yaml"
-    _sys_path = workspace_root / "engine" / "system_nodes" / f"{nid}.yaml"
-    _node_path = next((p for p in (_local_path, _usr_path, _builtin_path, _sys_path, Path(__file__).resolve().parent / "builtin" / "nodes" / f"{nid}.yaml") if p.is_file()), _usr_path)
+    _node_path = next((p for p in (_local_path, _usr_path, _builtin_path, Path(__file__).resolve().parent / "builtin" / "nodes" / f"{nid}.yaml") if p.is_file()), _usr_path)
     data = load_yaml_dict(_node_path)
     if not isinstance(data, dict):
         return None
@@ -121,14 +124,11 @@ def _node_from_dict(workspace_root: Path, nid: str, data: dict) -> Node | None:
     if node_type not in {"ai", "tool", "script"}:
         return None
 
-    # prompt：字符串→字符串模式，列表→block 列表模式
-    raw_prompt = data.get("prompt")
-    if isinstance(raw_prompt, list):
-        prompt = raw_prompt
-    elif isinstance(raw_prompt, str):
-        prompt = raw_prompt.strip()
-    else:
-        prompt = ""
+    # 提示词只来自预设（engine/prompt_presets.py）；节点内联 prompt 已迁移删除。
+    if "prompt" in data:
+        raise NodeConfigError(
+            f"节点 {nid} 仍含 prompt 字段：提示词已改由 config/prompts/ 预设提供，{MIGRATE_HINT}")
+    preset = str(data.get("preset") or "").strip()
 
     # [AutoC 2026-06-09] Why: YAML may carry arbitrary values, but script execution expects source text.
     # How: accept only string script bodies and parse a positive numeric timeout with a safe default.
@@ -141,16 +141,6 @@ def _node_from_dict(workspace_root: Path, nid: str, data: dict) -> Node | None:
         script_timeout_sec = 30.0
     if script_timeout_sec <= 0:
         script_timeout_sec = 30.0
-
-    # model：直接值或 $ENV{} 引用
-    raw_model = str(data.get("model") or "").strip()
-    model = resolve_env_ref(raw_model) if raw_model else ""
-
-    # 可选独立 api_key / base_url
-    raw_api_key = str(data.get("api_key") or "").strip()
-    api_key = resolve_env_ref(raw_api_key) if raw_api_key else ""
-    raw_base_url = str(data.get("base_url") or "").strip()
-    base_url = resolve_env_ref(raw_base_url) if raw_base_url else ""
 
     # [AutoC 2026-08-31] "allow" 作为 "allowlist" 别名。Why: dict 形态给出
     # allow 列表时 mode 写 "allow" 是直观写法（mini 节点配置实测踩坑：
@@ -242,13 +232,6 @@ def _node_from_dict(workspace_root: Path, nid: str, data: dict) -> Node | None:
     raw_output = str(data.get("output") or "").strip()
     output = raw_output
 
-    # provider — 节点 yaml 可指定 provider 类型
-    raw_provider = str(data.get("provider") or "").strip().lower()
-    # [provider-registry 2026-05-03] 从 registry 动态校验 provider 名称。
-    # 原因：固定白名单会阻止新 provider 插件；做法：读取 ProviderRegistry.list()；
-    # 目的：注册成功的 provider 可以直接被节点配置使用，未知值仍回退为空字符串。
-    provider = raw_provider if raw_provider in {"", *provider_registry.list()} else ""
-
     # provider_options — 透传给 provider 的参数（如 Anthropic thinking、OpenAI reasoning 等）
     raw_po = data.get("provider_options")
     provider_options = dict(raw_po) if isinstance(raw_po, dict) else {}
@@ -272,7 +255,8 @@ def _node_from_dict(workspace_root: Path, nid: str, data: dict) -> Node | None:
     # both beside the other non-terminal control tools. Purpose: "all" and list-based
     # node policies expose the same supported pseudo-tool vocabulary.
     _CONTROL_NAMES = {"finish", "ask", "intermediate_reply", "compact_context",
-                      "dispatch_to", "preempt_task", "spawn_worker", "manage_workers", "switch_node"}
+                      "dispatch_to", "preempt_task", "spawn_worker", "manage_workers", "switch_node",
+                      "read_tool_result", "tool_help"}
     if isinstance(_ct_raw, str):
         control_tools: Any = _ct_raw.strip().lower() if _ct_raw.strip().lower() in {"all", "none"} else "all"
     elif isinstance(_ct_raw, list):
@@ -283,14 +267,21 @@ def _node_from_dict(workspace_root: Path, nid: str, data: dict) -> Node | None:
     else:
         control_tools = "all"
 
+    _tc_raw = str(data.get("tool_catalog") or "").strip().lower()
+    tool_catalog = _tc_raw if _tc_raw in {"off", "auto", "on"} else ""
+    _tce_raw = data.get("tool_catalog_expand")
+    tool_catalog_expand = [
+        str(x).strip() for x in _tce_raw if isinstance(x, str) and x.strip()
+    ] if isinstance(_tce_raw, list) else []
+
     # [2026-05-27] extra dict：收集 yaml 中 core 不认识的字段（如 memory_book），
     # 供插件层通过 ToolContext._node_extra 零 IO 读取。
     _KNOWN_KEYS = {
-        "kind", "id", "type", "name", "description", "model", "api_key",
-        "base_url", "prompt", "tool_access", "skills", "memories",
-        "tool_mode", "output_mode", "output", "provider", "provider_options",
+        "kind", "id", "type", "name", "description",
+        "preset", "tool_access", "skills", "memories",
+        "tool_mode", "output_mode", "output", "provider_options",
         "delegate_targets", "persistent", "script", "script_timeout_sec",
-        "control_tools",
+        "control_tools", "tool_catalog", "tool_catalog_expand",
     }
     extra = {k: v for k, v in data.items() if k not in _KNOWN_KEYS}
 
@@ -299,10 +290,7 @@ def _node_from_dict(workspace_root: Path, nid: str, data: dict) -> Node | None:
         type=node_type,
         name=str(data.get("name") or nid).strip(),
         description=str(data.get("description") or "").strip(),
-        model=model,
-        api_key=api_key,
-        base_url=base_url,
-        prompt=prompt,
+        preset=preset,
         script=script,
         script_timeout_sec=script_timeout_sec,
         tool_access=ta,
@@ -311,10 +299,11 @@ def _node_from_dict(workspace_root: Path, nid: str, data: dict) -> Node | None:
         tool_mode=tool_mode,
         output_mode=output_mode,
         output=output,
-        provider=provider,
         provider_options=provider_options,
         delegate_targets=delegate_targets,
         persistent=persistent,
         control_tools=control_tools,
+        tool_catalog=tool_catalog,
+        tool_catalog_expand=tool_catalog_expand,
         extra=extra,
     )
