@@ -8,9 +8,9 @@ from .config import GROUP_HISTORY_MAX
 from .config import ONEBOT_IDEMPOTENCY_MAX_ITEMS
 from .config import ONEBOT_IDEMPOTENCY_SENT_TTL_SECONDS
 from .config import ONEBOT_IDEMPOTENCY_STORE_FILE
-from .config import QQ_MESSAGE_LIMIT
 from .config import RECENT_IMAGE_MAX_ITEMS
 from .send_contract import TwoPhaseIdempotencyStore
+from clonoth_qq_behavior import QQBehavior
 from clonoth_sdk import ClonothClient
 from clonoth_sdk import EventRouter
 from clonoth_sdk import SessionState
@@ -67,9 +67,6 @@ _SPLIT_SIGNAL = "[SPLIT]"
 _HISTORY_MAX_LEN = GROUP_HISTORY_MAX
 
 
-_QQ_MESSAGE_LIMIT = QQ_MESSAGE_LIMIT
-
-
 _FORWARD_MSG_MAX_DEPTH = FORWARD_MSG_MAX_DEPTH
 
 
@@ -83,6 +80,15 @@ _QQ_EMOJI_MARK_RE = re.compile(r"\[QQ_EMOJI:(.+?)\]")
 
 
 _AT_QQ_RE = re.compile(r"\[(?:CQ:)?at[,:][^\]]*?qq=([^,\]\s]+)", re.IGNORECASE)
+
+
+_DRAW_DIRECT_RE = re.compile(r"^(?:[/／!！]?\s*(?:生图|画图|绘图|nai生图|novelai生图)|/(?:draw|nai|novelai))\s*(.*)$", re.IGNORECASE)
+
+
+_DRAW_HELP_RE = re.compile(r"^(?:[/／!！]?\s*(?:生图帮助|画图帮助|绘图帮助|画师串帮助)|/(?:drawhelp|naihelp))\s*$", re.IGNORECASE)
+
+
+_DRAW_PRESET_LIST_RE = re.compile(r"^(?:[/／!！]?\s*(?:画师串列表|绘图预设列表|生图预设列表|画风列表)|/(?:drawpresets|presets))\s*$", re.IGNORECASE)
 
 
 # [AutoC] 管理员快捷切换全局主模型：/切换模型 <模型名>。
@@ -99,53 +105,14 @@ _MODEL_SHOW_RE = re.compile(
 )
 
 
+_DRAW_PRESET_SWITCH_RE = re.compile(r"^(?:[/／!！]?\s*(?:切换画师串|切换绘图预设|切换生图预设|切换画风)|/(?:setdrawpreset|preset))\s+(.+?)\s*$", re.IGNORECASE)
+
+
+DRAW_NODE_ID = "draw.novelai_planner"
+
+
 # 2026-07-09: 旧的"5~12 位数字一律当作 QQ 号"兜底匿名正则已废弃（会误伤金额/验证码/
 # 日期等普通数字）。现改为只对采集入口登记的已知真实 ID 做精确匿名，不再保留该正则。
-# 2026-05-03 修改原因：QQ 端需要把 Clonoth 任务生命周期映射为离散 React 阶段。
-# 做法是集中维护阶段到 emoji_id 的映射和阶段顺序，目的在于后续回调只声明
-# 目标阶段，避免 stream_delta 高频到达时重复调用 OneBot React API。
-_REACT_STAGE_EMOJIS = {
-    "received": "76",
-    "submitted": "281",
-    "thinking": "178",
-    "tool": "97",
-    "writing": "326",
-}
-
-
-_REACT_STAGE_ORDER = {
-    "received": 1,
-    "submitted": 2,
-    "thinking": 3,
-    "tool": 4,
-    "writing": 5,
-}
-
-
-_REACT_CLEANUP_EMOJIS = tuple(_REACT_STAGE_EMOJIS.values())
-
-
-_SEARCH_PROGRESS_FIRST_NOTICE = "已收到联网搜索请求，正在检索网页资料，可能需要几秒钟……"
-
-
-_SEARCH_PROGRESS_STILL_RUNNING_NOTICE = "还在联网搜索中，我会拿到结果后马上整理回复。"
-
-
-_SEARCH_PROGRESS_STILL_RUNNING_INTERVAL_SEC = 20.0
-
-
-# [2026-09-17] “还在联网搜索中”最多发几条。日志证实投递失败后 trigger 挂到 10 分钟
-# 超时才被清理，期间每 20 秒刷一条共 27 条；这里硬限上限，避免刷屏。
-_SEARCH_PROGRESS_STILL_RUNNING_MAX_COUNT = int(
-    os.environ.get("ONEBOT_SEARCH_PROGRESS_MAX_STILL_NOTICES", "3") or "3"
-)
-
-
-# [2026-09-17] 最终回复进死信（QQ 侧未确认送达且不可重试）时给用户的一句提示。
-# 措辞兼顾“其实已送达”的歧义超时场景，不断言一定没发出去。
-_DELIVERY_DEAD_LETTER_NOTICE = "刚才的回复 QQ 侧没有确认送达，如果你没收到，请重新问我一次。"
-
-
 # [2026-07-22] 图片 sendMsg 超时后，延迟多久再用 base64:// 补发一次。
 # 给 NapCat/NTQQ 一点时间把“已提交但未 ack”的首发真正落地，降低补发双发概率。
 _IMAGE_TIMEOUT_RESEND_DELAY_SEC = float(os.environ.get("ONEBOT_IMAGE_TIMEOUT_RESEND_DELAY_SEC", "3") or "3")
@@ -169,7 +136,6 @@ _conversation_bots: Dict[str, Bot] = {}
 _persisted_session_targets: Dict[str, Dict[str, Any]] = {}
 
 
-_last_bot: Optional[Bot] = None
 
 
 @dataclass
@@ -235,8 +201,8 @@ def sent_faces(message_id: Any) -> List[str]:
 
 
 @dataclass
-class QueuedInbound:
-    matcher: Any
+class InboundItem:
+    """一条组装好的入站消息。私聊普通消息的 text 为空，由 routing 用 block 统一组装包络。"""
     bot: Bot
     event: Event
     channel: str
@@ -247,19 +213,9 @@ class QueuedInbound:
     is_dm: bool
     platform_updates: Dict[str, Any]
     user_text: str
+    behavior: QQBehavior
     entry_node_id: str = ""
-
-
-_qq_queue: Deque[QueuedInbound] = deque()
-
-
-_qq_queue_by_key: Dict[str, QueuedInbound] = {}
-
-
-_qq_queue_condition = asyncio.Condition()
-
-
-_qq_waiting_replies: Dict[str, asyncio.Event] = {}
+    block: str = ""
 
 
 _auto_like_today: Dict[int, str] = {}
@@ -289,9 +245,6 @@ _event_router: Optional[EventRouter] = None
 _router_task: Optional[asyncio.Task] = None
 
 
-_qq_queue_tasks: List[asyncio.Task] = []
-
-
 _callbacks: Any = None  # callbacks.TangQiuCallbacks, set on startup
 
 
@@ -308,6 +261,9 @@ _CLEAR_CONTEXT_RE = re.compile(
     r"|[/／](?:reset|clear|new))\s*$",
     re.IGNORECASE,
 )
+
+# 重新投递本会话最近一条死信（没有死信时为最近一条已发送的最终回复）；会话内任何人可用。
+_RESEND_RE = re.compile(r"^(?:[/／!！]?\s*重发|[/／]resend)\s*$", re.IGNORECASE)
 
 
 # 命令别名：群聊里直接清当前群；私聊里列可清理群名或按群名清指定群。

@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from clonoth_fs import atomic_write_json
+
 from .resume_builder import _select_attachments
 from ..compact_flow import prepare_compaction
 from ..protocol import TaskAction, ACTION_ASK, ACTION_DISPATCH, ACTION_FINISH
@@ -137,6 +139,20 @@ async def _handle_pseudo_tool(ls: _LoopState, pseudo_call, step: int) -> TaskAct
                 _reply_payload["attachments"] = _reply_atts
             await ls.rctx.emit_event("intermediate_reply", _reply_payload)
         _emit_pseudo_tool_result(ls, pseudo_call, "ok")
+        return None
+
+    # read_tool_result: 非终止，按 tool_call_id 读回被请求视图折叠的工具结果
+    if pseudo_call.name == "read_tool_result":
+        from ..context_window import readback
+
+        _emit_pseudo_tool_result(ls, pseudo_call, json.dumps(readback.handle(ls, args), ensure_ascii=False))
+        return None
+
+    # tool_help: 非终止，返回骨架化工具的完整定义
+    if pseudo_call.name == "tool_help":
+        from ..context_window import tool_catalog
+
+        _emit_pseudo_tool_result(ls, pseudo_call, json.dumps(tool_catalog.handle(ls, args), ensure_ascii=False))
         return None
 
     # compact_context: 非终止，手动压缩
@@ -763,7 +779,6 @@ async def _handle_pseudo_dispatch(ls: _LoopState, args: dict, pseudo_call) -> No
         prefix_msgs = _extract_cache_warm_fork_prefix(ls)
         if prefix_msgs:
             snap_dir = Path(ls.rctx.workspace_root) / "data" / "temp" / "fork_snapshots"
-            snap_dir.mkdir(parents=True, exist_ok=True)
             snap_name = f"fork_{_uuid.uuid4().hex}.json"
             snap_path = snap_dir / snap_name
             snap_payload = {
@@ -771,7 +786,7 @@ async def _handle_pseudo_dispatch(ls: _LoopState, args: dict, pseudo_call) -> No
                 "openai_tools": copy.deepcopy(getattr(ls, "openai_tools", None) or []),
                 "sticky_session_id": parent_sticky_sid,
             }
-            snap_path.write_text(json.dumps(snap_payload, ensure_ascii=False), encoding="utf-8")
+            atomic_write_json(snap_path, snap_payload)
             dispatch_origin["fork_snapshot_path"] = f"data/temp/fork_snapshots/{snap_name}"
 
     inbound_payload: dict[str, Any] = {

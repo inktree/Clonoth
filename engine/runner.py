@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import inspect
 import json
 import os
 import signal
@@ -14,7 +13,6 @@ import httpx
 import yaml
 
 from clonoth_runtime import (
-    fetch_llm_secret,
     get_bool,
     get_entry_node_id,
     get_float,
@@ -22,18 +20,16 @@ from clonoth_runtime import (
     get_str,
     load_runtime_config,
     load_yaml_dict,
-    normalize_llm_secret,
-    resolve_system_model,
-    SYSTEM_NODE_MODEL_SLOTS,
 )
-from providers import registry as provider_registry
+import clonoth_channels
 from toolbox.context import ToolContext, platform_user_id_from_task_context
 from toolbox.registry import ToolRegistry
 
 from .inference import run_ai_node
 from .attachments import build_multimodal_content
 from .context import RunContext
-from .model import ResolvedProvider, _current_sticky_sid_var, resolve_provider, wrap_http_with_sticky_session
+from .llm_audit import capture_request
+from .model import ResolvedProvider, _current_sticky_sid_var, create_provider, provider_options_for, resolve_provider
 from .context_store import load_context_snapshot
 from .inference.tool_format import sanitize_control_tool_history
 
@@ -50,133 +46,6 @@ from .conversation_store import ConversationStore, Message, MessageType, is_dyna
 # 自动转发到 data/signals.jsonl 供监控使用。
 from engine.signals import get_bus
 from engine.signals.bridge import install_event_bridge
-
-
-def _provider_init_kwargs(
-    rp: Any,
-    *,
-    provider_name: str,
-    llm_http: httpx.AsyncClient,
-    api_key: str,
-    base_url: str,
-    provider_options: dict[str, Any],
-) -> dict[str, Any]:
-    """Build common constructor kwargs for provider classes."""
-    # [provider-registry 2026-05-03] 统一构造 provider 参数。
-    # 原因：runner 不应再按 provider 类型实例化不同类；做法：先组装一个超集 kwargs，
-    # 再由 _instantiate_provider 按构造签名过滤；目的：保留旧 provider 行为，同时支持新插件。
-    if provider_name in {"openai", "openai-responses"}:
-        resolved_api_key = rp.api_key or api_key
-        resolved_base_url = rp.base_url or base_url or None
-    else:
-        env_prefix = provider_name.upper().replace("-", "_")
-        fallback_env_key = os.environ.get("GEMINI_API_KEY", "") if provider_name.startswith("gemini") else ""
-        fallback_env_url = os.environ.get("GEMINI_BASE_URL", "") if provider_name.startswith("gemini") else ""
-        resolved_api_key = rp.api_key or os.environ.get(f"{env_prefix}_API_KEY", "") or fallback_env_key or api_key
-        resolved_base_url = rp.base_url or os.environ.get(f"{env_prefix}_BASE_URL", "") or fallback_env_url or None
-    effective_po = _merge_provider_options(rp.provider_options or {}, provider_options)
-    # Priority for sticky_session: explicit provider_options (session_override > node > runtime)
-    # > config.yaml provider section (_provider_sticky_session).
-    sticky_cfg = effective_po.get("sticky_session")
-    if sticky_cfg is None:
-        sticky_cfg = effective_po.get("_provider_sticky_session")
-    sticky_sid = str(effective_po.get("_sticky_session_id") or _current_sticky_sid_var.get() or "").strip()
-    effective_http = wrap_http_with_sticky_session(llm_http, sticky_cfg, sticky_sid)
-    return {
-        "http": effective_http,
-        "api_key": resolved_api_key,
-        "base_url": resolved_base_url,
-        "model": rp.model,
-        "provider_options": effective_po,
-    }
-
-
-def _merge_provider_options(global_options: dict[str, Any], node_options: dict[str, Any]) -> dict[str, Any]:
-    """Merge global and node provider options, with node values taking priority."""
-    # [AutoC 2026-06-01] Why: provider-wide defaults belong in runtime.yaml, but
-    # individual nodes still need to override a nested option such as reasoning
-    # effort. How: recursively copy dict values from the global layer, then overlay
-    # node-level provider_options. Purpose: pass one complete provider_options dict
-    # to provider adapters without mutating runtime or node configuration objects.
-    merged: dict[str, Any] = dict(global_options or {})
-    for key, value in (node_options or {}).items():
-        base_value = merged.get(key)
-        if isinstance(base_value, dict) and isinstance(value, dict):
-            merged[key] = _merge_provider_options(base_value, value)
-        else:
-            merged[key] = value
-    return merged
-
-
-def _instantiate_provider(provider_cls: type, init_kwargs: dict[str, Any]) -> Any:
-    """Instantiate a provider, passing only kwargs its constructor accepts."""
-    # [provider-registry 2026-05-03] Provider 构造函数目前不完全一致。
-    # 原因：OpenAI 不接收 provider_options，而其他 provider 需要；做法：用签名过滤 kwargs，
-    # 若未来插件声明 **kwargs 则传入完整超集；目的：不强迫 Phase 1 改写所有 provider 构造函数。
-    signature = inspect.signature(provider_cls)
-    parameters = signature.parameters
-    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters.values()):
-        return provider_cls(**init_kwargs)
-    allowed = {
-        name
-        for name, param in parameters.items()
-        if param.kind in {inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}
-    }
-    return provider_cls(**{key: value for key, value in init_kwargs.items() if key in allowed})
-
-
-def _apply_system_model_slot(workspace_root: Path, node: Any) -> Any:
-    """Return the node with its system_models slot applied (system nodes only).
-
-    A configured slot (config.yaml system_models.<slot> or CLONOTH_<SLOT>_* env)
-    replaces the node's own channel and model: an empty provider follows the
-    global active channel, and empty model/base_url/api_key come from that
-    channel's config section.
-    """
-    slot = SYSTEM_NODE_MODEL_SLOTS.get(node.id, "")
-    if not slot:
-        return node
-    sm = resolve_system_model(workspace_root, slot)
-    if not (sm.provider or sm.model or sm.base_url or sm.api_key):
-        return node
-    return dataclasses.replace(
-        node,
-        provider=sm.provider,
-        model=sm.model,
-        base_url=sm.base_url,
-        api_key=sm.api_key,
-    )
-
-
-def _create_provider_from_registry(
-    rp: Any,
-    *,
-    llm_http: httpx.AsyncClient,
-    api_key: str,
-    base_url: str,
-    provider_options: dict[str, Any],
-) -> Any:
-    """Resolve and instantiate the configured provider through ProviderRegistry."""
-    requested_name = (rp.provider_type or "openai").strip().lower()
-    provider_cls = provider_registry.get(requested_name)
-    provider_name = requested_name
-    if provider_cls is None:
-        # [provider-registry 2026-05-03] 未注册 provider 保持旧行为：回退到 OpenAI。
-        # 原因：过去未知 provider 会落入默认 OpenAI 分支；做法：registry miss 时取 openai；
-        # 目的：配置错误不改变历史降级语义。
-        provider_cls = provider_registry.get("openai")
-        provider_name = "openai"
-    if provider_cls is None:
-        raise RuntimeError("provider registry did not register the fallback 'openai' provider")
-    init_kwargs = _provider_init_kwargs(
-        rp,
-        provider_name=provider_name,
-        llm_http=llm_http,
-        api_key=api_key,
-        base_url=base_url,
-        provider_options=provider_options,
-    )
-    return _instantiate_provider(provider_cls, init_kwargs)
 
 
 _NODE_INFO_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
@@ -209,8 +78,7 @@ def _node_info_path_and_mtime(workspace_root: Path, node_id: str) -> tuple[Path 
         return None, -1
     _usr_path = workspace_root / "config" / "nodes" / f"{node_id}.yaml"
     _local_path = _usr_path.with_name(f"{node_id}.local.yaml")
-    _sys_path = workspace_root / "engine" / "system_nodes" / f"{node_id}.yaml"
-    for path in (_local_path, _usr_path, _sys_path):
+    for path in (_local_path, _usr_path):
         try:
             return path, int(os.stat(path).st_mtime_ns)
         except OSError:
@@ -475,7 +343,7 @@ def _message_to_history_dict(
             # Read by compact's prompt-token seed to discount images that were
             # counted in that task's prompt_tokens but are no longer sent.
             _meta["_stripped_images_count"] = _image_count
-    # P6 Snip Compact: 将 source_task_id 透传到 _meta，供 snip_history 按 task 过滤
+    # P6 Snip Compact: 将 source_task_id 透传到 _meta，供 compact 与请求视图按 task 分段
     if msg.source_task_id:
         _meta["source_task_id"] = msg.source_task_id
     if msg.created_at and not _meta.get("timestamp"):
@@ -761,7 +629,9 @@ async def worker_loop(*, supervisor_url: str, workspace_root: Path, worker_id: s
 
     async with (
         httpx.AsyncClient(timeout=sup_timeout, trust_env=False, headers=_sup_headers) as http,
-        httpx.AsyncClient(timeout=llm_timeout, trust_env=False) as llm_http,
+        # engine.llm_audit captures the request body exactly as sent.
+        httpx.AsyncClient(timeout=llm_timeout, trust_env=False,
+                          event_hooks={"request": [capture_request]}) as llm_http,
     ):
         await wait_supervisor(http, supervisor_url)
 
@@ -923,8 +793,6 @@ async def _handle_task(
         # same terminal-state fallback as model/tool errors. Previously a 401 here
         # escaped _handle_task before heartbeat setup and before complete_task,
         # leaving the task silent until the zombie reaper expired its lease.
-        cfg_raw = await fetch_llm_secret(http, sup_url)
-        api_key, base_url, default_model = normalize_llm_secret(cfg_raw)
         _hb = asyncio.create_task(_heartbeat(http, sup_url, task_id, worker_id))
 
         if kind == "node":
@@ -932,8 +800,6 @@ async def _handle_task(
                 http=http, llm_http=llm_http, sup_url=sup_url, ws_root=ws_root,
                 registry=registry, task=item, worker_id=worker_id,
                 session_id=session_id, session_generation=session_generation,
-                api_key=api_key, base_url=base_url,
-                default_model=default_model,
             )
         elif kind == "tool":
             result = await _run_tool_task(
@@ -1047,9 +913,6 @@ async def _run_node_task(
     worker_id: str,
     session_id: str,
     session_generation: int,
-    api_key: str,
-    base_url: str,
-    default_model: str,
 ) -> dict[str, Any]:
     task_id = str(task.get("task_id") or "").strip()
     node_id = str(task.get("node_id") or "").strip()
@@ -1065,15 +928,11 @@ async def _run_node_task(
     node = load_node(ws_root, node_id)
     if node is None:
         return {"action": "fail", "node_id": node_id, "error": f"node not found: {node_id}"}
-    # [AutoC 2026-08-01] api_key 检查移至 provider 构造之后。
-    # 全局 key 为空不代表最终无 key：resolve_provider 会从
-    # node.api_key / config.yaml provider section / 环境变量中取。
 
     rctx = RunContext(
         workspace_root=ws_root, supervisor_url=sup_url,
         session_id=session_id, worker_id=worker_id,
         http=http, llm_http=llm_http,
-        api_key=api_key, base_url=base_url, default_model=default_model,
         user_text=str(input_data.get("instruction") or "").strip(),
         task_id=task_id, session_generation=session_generation,
         parent_session_id=parent_session_id,
@@ -1251,39 +1110,11 @@ async def _run_node_task(
             session_provider_override = await _fetch_session_provider_override(
                 http, sup_url, str(_disp_orig["parent_session_id"]).strip()
             )
-        # [2026-06-07] Why: resolve_provider needs all provider sections from config.yaml
-        # to look up the default model for a non-global provider (e.g. openai-responses).
-        # How: load config.yaml and extract provider blocks (dicts with base_url/model/api_key).
-        # Purpose: setting provider=X on a node automatically uses X's configured model.
-        _config_data = load_yaml_dict(ws_root / "data" / "config.yaml")
-        _provider_configs = {
-            k: v for k, v in (_config_data if isinstance(_config_data, dict) else {}).items()
-            if isinstance(v, dict) and any(pk in v for pk in ("base_url", "api_key", "model"))
-        }
-        # [AutoC 2026-06-16] Why: config.yaml provider is the global active channel,
-        # not only a label in settings. How: pass it into resolve_provider as the
-        # default provider for nodes that do not pin node.provider. Purpose: switching
-        # ACTIVE to deepseek/openai-responses changes ordinary AI task routing.
-        _active_provider = str((_config_data or {}).get("provider") or "openai").strip() if isinstance(_config_data, dict) else "openai"
-        _resolve_node = _apply_system_model_slot(ws_root, node)
-        rp = resolve_provider(
-            ws_root,
-            _resolve_node,
-            default_model,
-            session_override=session_provider_override,
-            provider_configs=_provider_configs,
-            default_provider_type=_active_provider,
-        )
-        provider_cfg = (runtime_cfg.get("providers") or {}).get(rp.provider_type or "openai")
-        global_provider_options = provider_cfg.get("options") if isinstance(provider_cfg, dict) else {}
-        if not isinstance(global_provider_options, dict):
-            global_provider_options = {}
-        node_provider_options = getattr(node, "provider_options", {}) or {}
-        if not isinstance(node_provider_options, dict):
-            node_provider_options = {}
-        _po = _merge_provider_options(global_provider_options, node_provider_options)
-        if isinstance(getattr(rp, "provider_options", None), dict) and rp.provider_options:
-            _po = _merge_provider_options(_po, rp.provider_options)
+        try:
+            rp = resolve_provider(ws_root, node, session_override=session_provider_override)
+        except clonoth_channels.ChannelError as exc:
+            return {"action": "fail", "node_id": node_id, "error": f"{exc}（节点 {node_id}）"}
+        _po = provider_options_for(runtime_cfg, rp, getattr(node, "provider_options", None))
         # Compute durable sticky session ID (avoiding transient branch_xxxx and fresh child UUIDs)
         _ctx_mode_for_sticky = str(input_data.get("context_mode") or "").strip()
         if input_data.get("_system_task") or str(node.id).startswith("system."):
@@ -1314,21 +1145,17 @@ async def _run_node_task(
         # [provider-registry 2026-05-03] Provider 创建改为 registry 查找。
         # 原因：旧 if-elif 每新增 provider 都要改 runner；做法：按 rp.provider_type 找类并传统一 kwargs；
         # 目的：保持现有四个 provider 行为不变，同时让 providers/*.py 插件可自动接入。
-        provider = _create_provider_from_registry(
-            rp,
-            llm_http=llm_http,
-            api_key=api_key,
-            base_url=base_url,
-            provider_options=_po,
-        )
+        try:
+            provider = create_provider(rp, llm_http=llm_http, provider_options=_po)
+        except clonoth_channels.ChannelError as exc:
+            return {"action": "fail", "node_id": node_id, "error": str(exc)}
         # [AutoC 2026-08-01] 在 provider 构造之后检查实际解析出的 key。
-        # fallback 链：session_override → node.api_key → config.yaml provider section
-        # → {PREFIX}_API_KEY 环境变量 → 全局 api_key。全部为空才报错。
+        # key 只来自渠道方案（或会话覆盖）。
         _actual_key = getattr(provider, '_api_key', None) or ''
         if not _actual_key:
             return {
                 "action": "fail", "node_id": node_id,
-                "error": f"LLM provider api_key not configured (provider={rp.provider_type}, node={node_id})."
+                "error": f"渠道方案「{rp.channel_id}」没有 API Key（节点 {node_id}）。"
             }
 
     await rctx.emit_event("node_started", {

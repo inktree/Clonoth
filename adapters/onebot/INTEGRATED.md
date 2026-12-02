@@ -173,7 +173,7 @@ python -c "import httpx; print(httpx.get('http://127.0.0.1:8765/v1/health', time
 检查 NapCat：
 
 ```bash
-python adapters/onebot/napcat_manager.py status
+python -m adapters.onebot.napcat_manager status
 ```
 
 启动项目内 OneBot 接入层：
@@ -185,9 +185,9 @@ python adapters/onebot/app.py
 管理 NapCat：
 
 ```bash
-python adapters/onebot/napcat_manager.py start --reverse-host 127.0.0.1 --reverse-port 18080 --reverse-suffix /onebot/v11/ws --quick-login <BOT_QQ>
-python adapters/onebot/napcat_manager.py stop
-python adapters/onebot/napcat_manager.py status
+python -m adapters.onebot.napcat_manager start --reverse-host 127.0.0.1 --reverse-port 18080 --reverse-suffix /onebot/v11/ws --quick-login <BOT_QQ>
+python -m adapters.onebot.napcat_manager stop
+python -m adapters.onebot.napcat_manager status
 ```
 
 检查端口连接：
@@ -223,23 +223,28 @@ QQ 语音输入和语音回复已经接入现有 Mimo ASR/TTS 工作流。
 2. 转写完成后，本地语音文件会被删除。会话上下文只保留转写文本和输入方式标记。
 3. 用户用语音发送消息时，本轮默认允许语音回复。适配器会提示模型用 `<tts>...</tts>` 标出适合发成 QQ 语音的内容。
 4. 用户用文字发送消息时，默认仍以文字回复。模型判断确实适合语音回复时，可以主动输出 `<tts>...</tts>` 段。
-5. OneBot 适配器收到最终回复后，会提取 TTS 段，调用 Supervisor 的 `/v1/audio/synthesize` 合成音频。
+5. OneBot 适配器收到最终回复后，用 `clonoth_sdk.speech` 提取 `<tts voice="" instruction="" backend="">` 段，调用 Supervisor 的 `/v1/audio/synthesize` 合成音频；音色与后端来自标签或 `data/config.yaml` 的 `audio` 默认值（见 `docs/web_voice_tts.md`）。
 6. 合成后的音频优先用 QQ `record` 消息发送。发送失败时退回为普通文件上传。
 7. TTS 音频发送完成后会被删除。长期不保留接收和生成的音频文件。
 
-相关配置位于 `config/runtime.yaml`：
+语音输入与音频文件处理在 `config/runtime.yaml`（改后需重启 OneBot）：
 
 ```yaml
 onebot_voice_input: true
-onebot_voice_reply: true
-onebot_voice_reply_on_voice_input: true
-onebot_voice_reply_auto_on_text: true
-onebot_voice_reply_private: true
-onebot_voice_reply_group: true
 onebot_delete_audio_after_use: true
 onebot_tts_format: "wav"
-onebot_tts_voice: ""
-onebot_tts_instruction: ""
+```
+
+是否语音回复属于 QQ 交互行为，在 `data/config.yaml` 的 `qq.voice_reply`（网页设置 → QQ，下一条消息生效）：
+
+```yaml
+qq:
+  voice_reply:
+    enabled: false        # 配好 TTS 后端再打开；关闭时不向模型注入 <tts> 提示
+    on_voice_input: true  # 用户发语音时回复语音
+    auto_on_text: true    # 用户发文字时允许模型标 <tts> 段
+    private: true
+    group: true
 ```
 
 用户不需要输入 `[TTS:auto]` 或其他特殊标记。语音回复标记由模型按适配器注入的提示生成。
