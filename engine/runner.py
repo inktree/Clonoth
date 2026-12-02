@@ -426,29 +426,10 @@ def _wrap_stored_inbound_callback(content: Any, *, message_type: str, meta: dict
     return content
 
 
-def _is_qq_task_context(task_context: dict[str, Any], runtime_cfg: dict[str, Any]) -> bool:
-    """Return True for QQ / OneBot conversations (including dispatched child tasks)."""
-    auth = task_context.get("platform_auth") if isinstance(task_context.get("platform_auth"), dict) else {}
-    hints = task_context.get("route_hints") if isinstance(task_context.get("route_hints"), dict) else {}
-    platform = str(auth.get("platform") or hints.get("platform") or "").strip().lower()
-    if platform in {"qq", "onebot"}:
-        return True
-    conv_key = str(
-        task_context.get("route_conversation_key")
-        or task_context.get("conversation_key")
-        or ""
-    ).strip()
-    from engine.builtin.knowledge_inject import isolated_conversation_key
-
-    isolated_key = isolated_conversation_key(conv_key, runtime_cfg)
-    return isolated_key.startswith("qq_") or conv_key.startswith("qq_")
-
-
 def _message_to_history_dict(
     msg: Message,
     *,
     current_task_id: str = "",
-    strip_cross_task_images: bool = False,
 ) -> dict[str, Any]:
     """将 ConversationStore 的 Message 转为 runner 期望的 history dict 格式。
 
@@ -463,10 +444,11 @@ def _message_to_history_dict(
     if msg.id:
         d["id"] = msg.id
     _meta = dict(msg.meta) if msg.meta else {}
-    # QQ / OneBot history uses path annotations across tasks, avoiding repeated
-    # safety-filter failures and unrelated image tokens. Other platforms retain
-    # the original image blocks and their stable prefix across turns.
-    if strip_cross_task_images and isinstance(d["content"], list) and msg.source_task_id != current_task_id:
+    # Images from earlier tasks become path annotations on every platform: the
+    # model saw them in their own task, re-sending them costs image tokens every
+    # turn, and one image rejected by a safety filter must not fail every later
+    # turn. The path stays, so read_media can reopen it when needed.
+    if isinstance(d["content"], list) and msg.source_task_id != current_task_id:
         _image_count = sum(
             1 for p in d["content"] if isinstance(p, dict) and p.get("type") == "image_url"
         )
@@ -1134,7 +1116,6 @@ async def _run_node_task(
     # 加载 history，与 child session 同源；_persist_ctx 不写 snapshot。
     # flag 关闭时回退到旧 snapshot 机制（context_ref + load_context_snapshot）。
     _runtime_cfg_main = load_runtime_config(ws_root)
-    _strip_historical_images = _is_qq_task_context(rctx.task_context, _runtime_cfg_main)
     _main_conv_enabled = bool(
         _runtime_cfg_main.get("engine", {}).get("child_session", {}).get("main_session_enabled", True)
     )
@@ -1153,7 +1134,6 @@ async def _run_node_task(
             _message_to_history_dict(
                 m,
                 current_task_id=task_id,
-                strip_cross_task_images=_strip_historical_images,
             )
             for m in stored
             if m.role != "system"
@@ -1176,8 +1156,7 @@ async def _run_node_task(
                 _message_to_history_dict(
                     m,
                     current_task_id=task_id,
-                    strip_cross_task_images=_strip_historical_images,
-                )
+                    )
                 for m in stored
                 if m.role != "system"
             ]

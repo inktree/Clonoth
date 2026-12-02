@@ -1296,28 +1296,20 @@ def test_openai_responses_stateless_payload_and_item_conflict_recovery(failure_t
     asyncio.run(run())
 
 
-def test_cross_task_image_stripping_scoped_to_qq_only():
+def test_cross_task_images_become_path_annotations_on_every_platform():
+    """One rule for all platforms: earlier tasks' images are path annotations, the current task keeps them."""
     from engine.conversation_store import Message
-    from engine.runner import _is_qq_task_context, _message_to_history_dict
-
-    for key in ("discord:123", "agent:coder:discord:123", "web:main"):
-        assert not _is_qq_task_context({"conversation_key": key}, {})
-    for key in ("qq_group:100", "qq_private:200", "agent:coder:qq_group:100"):
-        assert _is_qq_task_context({"conversation_key": key}, {})
-    assert _is_qq_task_context({"platform_auth": {"platform": "onebot"}}, {})
+    from engine.runner import _message_to_history_dict
 
     content = [
         {"type": "text", "text": "Look at this"},
         {"type": "image_url", "image_url": {"url": "file://data/attachments/a.png"}},
     ]
     msg = Message(id="image-history", role="user", content=content, source_task_id="task-1")
-    retained = _message_to_history_dict(msg, current_task_id="task-2")
-    assert retained["content"] == content
-    assert "_stripped_images_count" not in retained["_meta"]
-    stripped = _message_to_history_dict(msg, current_task_id="task-2", strip_cross_task_images=True)
+    stripped = _message_to_history_dict(msg, current_task_id="task-2")
     assert isinstance(stripped["content"], str)
     assert "[image: data/attachments/a.png]" in stripped["content"]
     assert stripped["_meta"]["_stripped_images_count"] == 1
-    same_task = _message_to_history_dict(msg, current_task_id="task-1", strip_cross_task_images=True)
+    same_task = _message_to_history_dict(msg, current_task_id="task-1")
     assert same_task["content"] == content
     assert "_stripped_images_count" not in same_task["_meta"]
