@@ -17,6 +17,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from clonoth_fs import atomic_write_text
+
 from .result import hook_result
 
 logger = logging.getLogger(__name__)
@@ -95,8 +97,7 @@ class ErrorSnapshotHandler:
             }
 
             snap_path = snap_dir / filename
-            with open(snap_path, "w", encoding="utf-8") as f:
-                json.dump(snapshot, f, ensure_ascii=False, indent=2, default=str)
+            atomic_write_text(snap_path, json.dumps(snapshot, ensure_ascii=False, indent=2, default=str))
 
             # Housekeeping: keep newest N snapshots
             existing = sorted(snap_dir.glob("*.json"), key=lambda p: p.stat().st_mtime)

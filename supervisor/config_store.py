@@ -7,6 +7,8 @@ from typing import Any
 
 import yaml
 
+from clonoth_fs import atomic_write_yaml
+
 from .types import (
     AppConfigPublic,
     AppConfigSecret,
@@ -88,12 +90,7 @@ class ConfigStore:
                 data["openai"].setdefault(ek, ev)
         if self._extra_keys:
             data.update(self._extra_keys)
-        text = yaml.safe_dump(
-            data,
-            sort_keys=False,
-            allow_unicode=True,
-        )
-        self.path.write_text(text, encoding="utf-8")
+        atomic_write_yaml(self.path, data)
 
     def reload(self) -> AppConfigSecret:
         with self._lock:
@@ -300,9 +297,7 @@ class ConfigStore:
         return self._load_yaml_dict() or {"version": 1, "provider": "openai"}
 
     def _save_raw(self, data: dict[str, Any]) -> None:
-        """Write raw dict to YAML file."""
-        text = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
-        self.path.write_text(text, encoding="utf-8")
+        atomic_write_yaml(self.path, data)
 
     def _is_provider_block(self, val: Any) -> bool:
         return isinstance(val, dict) and any(k in val for k in ("base_url", "api_key", "model"))
